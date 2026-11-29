@@ -320,6 +320,11 @@ let shouldAnimateModal = false;
 let modalOverlayScrollTop = 0;
 let groupMemberPickerScrollTop = 0;
 let modalCardScrollTop = 0;
+let accountListHoverExpanded = false;
+let accountListHoverOpenTimer: number | undefined;
+let accountListHoverCloseTimer: number | undefined;
+let accountListHoverDesiredVisible: boolean | null = null;
+let accountListHoverApplyRunning = false;
 
 function modalOverlayClass(): string {
   return shouldAnimateModal ? "inline-modal animate-in" : "inline-modal";
@@ -1311,6 +1316,102 @@ async function callCommand(
   }
 }
 
+function clearAccountListHoverTimers(): void {
+  if (accountListHoverOpenTimer !== undefined) {
+    window.clearTimeout(accountListHoverOpenTimer);
+    accountListHoverOpenTimer = undefined;
+  }
+  if (accountListHoverCloseTimer !== undefined) {
+    window.clearTimeout(accountListHoverCloseTimer);
+    accountListHoverCloseTimer = undefined;
+  }
+}
+
+function canHoverAccountList(state: ManagerSnapshot): boolean {
+  return (
+    !isMobilePlatform(state.platform) &&
+    viewMode === "provider" &&
+    modal.kind === "none" &&
+    state.settings.autoHideAccountList &&
+    Boolean(state.activeAccount || state.switchingAccount)
+  );
+}
+
+async function applyAccountListHoverVisibility(): Promise<void> {
+  if (accountListHoverApplyRunning) return;
+  accountListHoverApplyRunning = true;
+  try {
+    while (accountListHoverDesiredVisible !== null) {
+      const visible = accountListHoverDesiredVisible;
+      accountListHoverDesiredVisible = null;
+      if (!snapshot) break;
+
+      if (visible) {
+        if (!canHoverAccountList(snapshot) || snapshot.accountListVisible) continue;
+        accountListHoverExpanded = true;
+      } else {
+        if (!accountListHoverExpanded) continue;
+        accountListHoverExpanded = false;
+        if (!snapshot.accountListVisible) continue;
+      }
+
+      saveScrollPosition();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("set_account_list_visible", {
+          visible,
+        });
+        syncViewModeFromSnapshot(snapshot);
+        render();
+        restoreScrollPosition();
+      } catch (err) {
+        if (visible) accountListHoverExpanded = false;
+        if (snapshot) {
+          snapshot = { ...snapshot, notice: String(err) };
+          render();
+          restoreScrollPosition();
+        }
+      }
+    }
+  } finally {
+    accountListHoverApplyRunning = false;
+    if (accountListHoverDesiredVisible !== null) {
+      void applyAccountListHoverVisibility();
+    }
+  }
+}
+
+function queueAccountListHoverVisibility(visible: boolean): void {
+  accountListHoverDesiredVisible = visible;
+  void applyAccountListHoverVisibility();
+}
+
+function scheduleAccountListHoverExpand(): void {
+  if (!snapshot || !canHoverAccountList(snapshot) || snapshot.accountListVisible) return;
+  cancelAccountListHoverCollapse();
+  if (accountListHoverOpenTimer !== undefined) return;
+  accountListHoverOpenTimer = window.setTimeout(() => {
+    accountListHoverOpenTimer = undefined;
+    if (!snapshot || !canHoverAccountList(snapshot) || snapshot.accountListVisible) return;
+    queueAccountListHoverVisibility(true);
+  }, 100);
+}
+
+function scheduleAccountListHoverCollapse(): void {
+  clearAccountListHoverTimers();
+  if (!accountListHoverExpanded) return;
+  accountListHoverCloseTimer = window.setTimeout(() => {
+    accountListHoverCloseTimer = undefined;
+    queueAccountListHoverVisibility(false);
+  }, 80);
+}
+
+function cancelAccountListHoverCollapse(): void {
+  if (accountListHoverCloseTimer !== undefined) {
+    window.clearTimeout(accountListHoverCloseTimer);
+    accountListHoverCloseTimer = undefined;
+  }
+}
+
 function currentProvider(state: ManagerSnapshot): ProviderInfo {
   return (
     state.providers.find((p) => p.id === state.selectedProviderId) ??
@@ -1711,7 +1812,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <span class="setting-label">打开账号页后自动收起左侧账号列表</span>
             <input id="modal-auto-hide-list-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoHideAccountList ? "checked" : ""} ${saving ? "disabled" : ""} />
           </label>
-          <div class="modal-hint">开启后，进入账号页面时自动收起列表并扩大页面区域；可从最左侧工具栏随时展开或再次收起。</div>
+          <div class="modal-hint">开启后，进入账号页面时自动收起列表并扩大页面区域；悬停最左侧「列表」按钮可临时展开，移出左侧区域后自动收起。</div>
           <div class="setting-field">
             <div class="setting-field-head">
               <label class="modal-desc" for="modal-sync-interval-input">后台静默保活 / 额度检测间隔（分钟）</label>
@@ -4167,6 +4268,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       visible: !state.accountListVisible,
     });
   });
+  document
+    .querySelector("#account-list-toggle-btn")
+    ?.addEventListener("pointerenter", scheduleAccountListHoverExpand);
 
   document.querySelector("#settings-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
@@ -6055,6 +6159,10 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
 }
 
 async function bootstrap(): Promise<void> {
+  const appRoot = document.querySelector<HTMLElement>("#app");
+  appRoot?.addEventListener("pointerenter", cancelAccountListHoverCollapse);
+  appRoot?.addEventListener("pointerleave", scheduleAccountListHoverCollapse);
+
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
