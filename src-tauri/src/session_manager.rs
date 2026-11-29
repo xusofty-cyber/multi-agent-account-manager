@@ -48,6 +48,8 @@ const AUTO_ROUTE_COOLDOWN_MS: u64 = 120_000;
 #[cfg(desktop)]
 const LEFT_PANE_WIDTH: f64 = 380.0;
 #[cfg(desktop)]
+const SERVICE_RAIL_WIDTH: f64 = 68.0;
+#[cfg(desktop)]
 const MAX_WARM_DESKTOP_VIEWS: usize = 10;
 #[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
@@ -3889,11 +3891,13 @@ pub struct ManagerSnapshot {
   pub active_account: Option<AccountKey>,
   pub switching_account: Option<AccountKey>,
   pub warm_accounts: Vec<AccountKey>,
+  pub warm_account_limit: usize,
   pub last_committed: Option<AccountKey>,
   pub pending_cleanup: Vec<AccountKey>,
   pub conflicts: Vec<ConflictItem>,
   pub notice: Option<String>,
   pub modal_active: bool,
+  pub account_list_visible: bool,
   pub settings: AppSettings,
   pub global_shortcut_active: bool,
   pub global_shortcut_error: Option<String>,
@@ -4121,6 +4125,7 @@ struct InnerState {
   pending_external_auth: Option<PendingExternalAuth>,
   notice: Option<String>,
   modal_active: bool,
+  account_list_visible_override: Option<bool>,
   global_shortcut_active: bool,
   global_shortcut_error: Option<String>,
   active_group_id: Option<String>,
@@ -4215,6 +4220,7 @@ impl SessionManager {
         pending_external_auth: None,
         notice: loaded.startup_notice,
         modal_active: false,
+        account_list_visible_override: None,
         global_shortcut_active: false,
         global_shortcut_error: None,
         active_group_id: None,
@@ -4269,6 +4275,13 @@ impl SessionManager {
     .map_err(|e| format!("应用全局快捷键中断: {e}"))?
   }
 
+  fn account_list_visible(locked: &InnerState) -> bool {
+    if !locked.store.settings.auto_hide_account_list || locked.active_slot.is_none() {
+      return true;
+    }
+    locked.account_list_visible_override.unwrap_or(false)
+  }
+
   fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -4286,6 +4299,11 @@ impl SessionManager {
 
     #[cfg(not(desktop))]
     let warm_accounts = Vec::new();
+
+    #[cfg(desktop)]
+    let warm_account_limit = MAX_WARM_DESKTOP_VIEWS;
+    #[cfg(not(desktop))]
+    let warm_account_limit = 0;
 
     let providers = all_provider_infos();
     let account_errors = locked
@@ -4306,11 +4324,13 @@ impl SessionManager {
       active_account,
       switching_account,
       warm_accounts,
+      warm_account_limit,
       last_committed: locked.store.last_committed.clone(),
       pending_cleanup: locked.store.pending_cleanup.clone(),
       conflicts: locked.conflicts.clone(),
       notice: locked.notice.clone(),
       modal_active: locked.modal_active,
+      account_list_visible: Self::account_list_visible(locked),
       settings: locked.store.settings.clone(),
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
@@ -4708,6 +4728,7 @@ impl SessionManager {
 
   async fn hide_foreground_slot(&self, app: &AppHandle, next_seq: u64, locked: &mut InnerState) {
     locked.pending_external_auth = None;
+    locked.account_list_visible_override = None;
     self.active_view_id.store(0, Ordering::SeqCst);
     if let Some(old_slot) = locked.active_slot.take() {
       #[cfg(desktop)]
@@ -4798,7 +4819,12 @@ impl SessionManager {
     );
     let _ = (win_w, win_h);
 
-    let left_phys = ((LEFT_PANE_WIDTH * scale).round().max(0.0) as u32).min(phys_size.width);
+    let visible_left_width = if Self::account_list_visible(locked) {
+      LEFT_PANE_WIDTH
+    } else {
+      SERVICE_RAIL_WIDTH
+    };
+    let left_phys = ((visible_left_width * scale).round().max(0.0) as u32).min(phys_size.width);
     let right_phys = phys_size.width.saturating_sub(left_phys);
 
     let active_committed_label = locked.active_slot.as_ref().and_then(|slot| {
@@ -4921,6 +4947,27 @@ impl SessionManager {
   pub async fn recompute_desktop_bounds(&self, app: &AppHandle) {
     let locked = self.inner.lock().await;
     Self::apply_desktop_layout_locked(app, &locked);
+  }
+
+  pub async fn set_account_list_visible(
+    &self,
+    app: &AppHandle,
+    visible: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.account_list_visible_override =
+        if locked.active_slot.is_some() && locked.store.settings.auto_hide_account_list {
+          Some(visible)
+        } else {
+          None
+        };
+      #[cfg(desktop)]
+      Self::apply_desktop_layout_locked(app, &locked);
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
   }
 
   pub async fn select_provider(
@@ -6086,6 +6133,7 @@ impl SessionManager {
     raw_shortcut: &str,
     auto_approve: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
+    auto_hide_account_list: Option<bool>,
     silent_sync_interval_mins: Option<u16>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
@@ -6125,6 +6173,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
+      let next_auto_hide = auto_hide_account_list.unwrap_or(previous.auto_hide_account_list);
       let next_interval = silent_sync_interval_mins
         .map(|v| v.min(120))
         .unwrap_or(previous.silent_sync_interval_mins);
@@ -6132,7 +6181,9 @@ impl SessionManager {
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
+      locked.store.settings.auto_hide_account_list = next_auto_hide;
       locked.store.settings.silent_sync_interval_mins = next_interval;
+      locked.account_list_visible_override = None;
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.settings = previous;
         return Err(err);
@@ -6167,6 +6218,8 @@ impl SessionManager {
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;
+      #[cfg(desktop)]
+      Self::apply_desktop_layout_locked(app, &locked);
       #[cfg(desktop)]
       let labels = locked
         .warm_pool

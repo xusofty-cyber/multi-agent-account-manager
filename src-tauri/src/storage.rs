@@ -72,6 +72,8 @@ pub struct AppSettings {
   pub auto_approve: bool,
   #[serde(default = "default_true")]
   pub isolate_same_proxy_keep_alive: bool,
+  #[serde(default)]
+  pub auto_hide_account_list: bool,
   #[serde(default = "default_silent_sync_interval_mins")]
   pub silent_sync_interval_mins: u16,
   #[serde(default)]
@@ -85,6 +87,7 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       auto_approve: false,
       isolate_same_proxy_keep_alive: true,
+      auto_hide_account_list: false,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       webdav: WebDavConfig::default(),
     }
@@ -608,6 +611,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.isolate_same_proxy_keep_alive = isolate;
+    }
+    if let Some(auto_hide) = settings_obj
+      .get("autoHideAccountList")
+      .or_else(|| settings_obj.get("auto_hide_account_list"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.auto_hide_account_list = auto_hide;
     }
     if let Some(interval) = settings_obj
       .get("silentSyncIntervalMins")

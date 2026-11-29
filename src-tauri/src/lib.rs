@@ -171,6 +171,19 @@ async fn set_modal_active(
 }
 
 #[tauri::command]
+async fn set_account_list_visible(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  visible: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换账号列表显示状态".to_string());
+  }
+  mgr.set_account_list_visible(&app, visible).await
+}
+
+#[tauri::command]
 async fn open_official_site(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -252,6 +265,7 @@ async fn update_app_settings(
   global_shortcut: String,
   auto_approve: Option<bool>,
   isolate_same_proxy_keep_alive: Option<bool>,
+  auto_hide_account_list: Option<bool>,
   silent_sync_interval_mins: Option<u16>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
@@ -264,6 +278,7 @@ async fn update_app_settings(
       &global_shortcut,
       auto_approve,
       isolate_same_proxy_keep_alive,
+      auto_hide_account_list,
       silent_sync_interval_mins,
     )
     .await
@@ -883,6 +898,7 @@ pub fn run() {
       reveal_downloaded_file,
       switch_account,
       set_modal_active,
+      set_account_list_visible,
       open_official_site,
       resolve_uuid_conflict,
       dismiss_notice,

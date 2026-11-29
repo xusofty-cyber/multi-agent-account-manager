@@ -106,6 +106,7 @@ type ModalMode =
       globalShortcut: string;
       autoApprove: boolean;
       isolateSameProxyKeepAlive: boolean;
+      autoHideAccountList: boolean;
       silentSyncIntervalMins: number;
       error?: string;
       saving?: boolean;
@@ -241,6 +242,8 @@ const ICON_THEME_LIGHT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="
 const ICON_THEME_SYSTEM = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`;
 const ICON_BOLT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
 const ICON_SORT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M6 12h12"/><path d="M10 18h4"/></svg>`;
+const ICON_PANEL_EXPAND = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="m13 9 3 3-3 3"/></svg>`;
+const ICON_PANEL_COLLAPSE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="m16 9-3 3 3 3"/></svg>`;
 const ICON_GROUP = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h.01"/><path d="M12 10h.01"/><path d="M16 10h.01"/></svg>`;
 const ICON_PIN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/></svg>`;
 const ICON_SYNC = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
@@ -1215,6 +1218,20 @@ async function setModal(next: ModalMode): Promise<void> {
     modalCardScrollTop = 0;
   }
   modal = next;
+  if (
+    isActive &&
+    snapshot &&
+    !snapshot.accountListVisible &&
+    snapshot.settings.autoHideAccountList
+  ) {
+    try {
+      snapshot = await invoke<ManagerSnapshot>("set_account_list_visible", {
+        visible: true,
+      });
+    } catch (err) {
+      snapshot = { ...snapshot, notice: String(err) };
+    }
+  }
   if (wasActive !== isActive) {
     try {
       snapshot = await invoke<ManagerSnapshot>("set_modal_active", {
@@ -1651,6 +1668,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "settings") {
     const saving = Boolean(modal.saving);
+    const warmCount = state.warmAccounts.length;
+    const warmLimit = state.warmAccountLimit || 10;
     const shortcutPresets = [
       { label: "默认", val: "CommandOrControl+Shift+M" },
       { label: "Alt+Space", val: "Alt+Space" },
@@ -1687,7 +1706,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <span class="setting-label">同代理仅保活当前账号（防多号同 IP 限流）</span>
             <input id="modal-isolate-proxy-checkbox" class="setting-checkbox" type="checkbox" ${modal.isolateSameProxyKeepAlive ? "checked" : ""} ${saving ? "disabled" : ""} />
           </label>
-          <div class="modal-hint">开启后，未配独立代理或共用同一代理的同平台账号仅保持当前活跃窗口，切号自动释放旧窗口；关闭则恢复全部后台预热保活。</div>
+          <div class="modal-hint">当前已保活 ${warmCount}/${warmLimit} 个窗口。上限为 ${warmLimit} 个；开启隔离开关时，同平台且同代理（含系统默认代理）的账号只保留当前窗口，切到未预热账号会重新加载。</div>
+          <label class="setting-row" for="modal-auto-hide-list-checkbox">
+            <span class="setting-label">打开账号页后自动收起左侧账号列表</span>
+            <input id="modal-auto-hide-list-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoHideAccountList ? "checked" : ""} ${saving ? "disabled" : ""} />
+          </label>
+          <div class="modal-hint">开启后，进入账号页面时自动收起列表并扩大页面区域；可从最左侧工具栏随时展开或再次收起。</div>
           <div class="setting-field">
             <div class="setting-field-head">
               <label class="modal-desc" for="modal-sync-interval-input">后台静默保活 / 额度检测间隔（分钟）</label>
@@ -3334,6 +3358,12 @@ function render(): void {
   const provider = currentProvider(snapshot);
   const isMobile = isMobilePlatform(snapshot.platform);
   const isGroupsView = !isMobile && viewMode === "groups";
+  const canToggleAccountList =
+    !isMobile &&
+    !isGroupsView &&
+    Boolean(snapshot.activeAccount || snapshot.switchingAccount) &&
+    Boolean(snapshot.settings.autoHideAccountList);
+  const accountListVisible = snapshot.accountListVisible !== false;
   const anyGroupNeedsAuth = snapshot.groupChats.some(groupHasNeedsAuth);
 
   if (isMobile) {
@@ -3363,6 +3393,12 @@ function render(): void {
           <div class="rail-brand" title="叠号 · AI 助手账号切换器">
             <img src="/logos/app-logo.svg" alt="叠号" class="rail-brand-img" draggable="false" />
           </div>
+          ${canToggleAccountList ? `
+            <button id="account-list-toggle-btn" class="rail-util-btn" type="button" title="${accountListVisible ? "收起账号列表" : "展开账号列表"}" aria-label="${accountListVisible ? "收起账号列表" : "展开账号列表"}" aria-pressed="${accountListVisible ? "false" : "true"}">
+              ${accountListVisible ? ICON_PANEL_COLLAPSE : ICON_PANEL_EXPAND}
+              <span class="rail-util-label">列表</span>
+            </button>
+          ` : ""}
           <div class="rail-divider"></div>
           <div class="rail-providers">
             <button id="group-chat-rail-btn" class="rail-btn ${isGroupsView ? "active" : ""}" title="多账号群聊（桌面端）" type="button">
@@ -3423,9 +3459,11 @@ function render(): void {
             </button>
           </div>
         </aside>
-        <section class="middle-column">
-          ${isGroupsView ? renderGroupMiddleContent(snapshot, provider) : renderMiddleContent(snapshot, provider)}
-        </section>
+        ${accountListVisible ? `
+          <section class="middle-column">
+            ${isGroupsView ? renderGroupMiddleContent(snapshot, provider) : renderMiddleContent(snapshot, provider)}
+          </section>
+        ` : ""}
         ${isGroupsView ? renderGroupRightStage(snapshot) : renderRightStage(snapshot, provider)}
       </div>
     `;
@@ -4123,6 +4161,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cycleThemeMode();
   });
 
+  document.querySelector("#account-list-toggle-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none") return;
+    await callCommand("set_account_list_visible", {
+      visible: !state.accountListVisible,
+    });
+  });
+
   document.querySelector("#settings-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
     await setModal({
@@ -4131,6 +4176,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       globalShortcut: state.settings.globalShortcut,
       autoApprove: Boolean(state.settings.autoApprove),
       isolateSameProxyKeepAlive: state.settings.isolateSameProxyKeepAlive ?? true,
+      autoHideAccountList: Boolean(state.settings.autoHideAccountList),
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
     });
   });
@@ -5195,6 +5241,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  document.querySelector<HTMLInputElement>("#modal-auto-hide-list-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.autoHideAccountList = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+
   document.querySelector<HTMLInputElement>("#modal-sync-interval-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "settings") {
       const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
@@ -5852,6 +5904,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           globalShortcut: currentModal.globalShortcut.trim(),
           autoApprove: currentModal.autoApprove,
           isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
+          autoHideAccountList: currentModal.autoHideAccountList,
           silentSyncIntervalMins: currentModal.silentSyncIntervalMins,
         });
       } finally {

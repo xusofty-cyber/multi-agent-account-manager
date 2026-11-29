@@ -21,6 +21,7 @@
     "allow-reveal-downloaded-file",
     "allow-switch-account",
     "allow-set-modal-active",
+    "allow-set-account-list-visible",
     "allow-open-official-site",
     "allow-resolve-uuid-conflict",
     "allow-dismiss-notice",

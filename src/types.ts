@@ -31,6 +31,7 @@ export interface AppSettings {
   globalShortcut: string;
   autoApprove: boolean;
   isolateSameProxyKeepAlive: boolean;
+  autoHideAccountList: boolean;
   silentSyncIntervalMins: number;
   webdav?: WebDavConfig;
 }
@@ -189,11 +190,13 @@ export interface ManagerSnapshot {
   activeAccount: AccountKey | null;
   switchingAccount: AccountKey | null;
   warmAccounts: AccountKey[];
+  warmAccountLimit: number;
   lastCommitted: AccountKey | null;
   pendingCleanup: AccountKey[];
   conflicts: ConflictItem[];
   notice: string | null;
   modalActive: boolean;
+  accountListVisible: boolean;
   settings: AppSettings;
   globalShortcutActive: boolean;
   globalShortcutError: string | null;

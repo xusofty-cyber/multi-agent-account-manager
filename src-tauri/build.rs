@@ -13,6 +13,7 @@ const APP_COMMANDS: &[&str] = &[
   "reveal_downloaded_file",
   "switch_account",
   "set_modal_active",
+  "set_account_list_visible",
   "open_official_site",
   "resolve_uuid_conflict",
   "dismiss_notice",
