@@ -602,6 +602,11 @@ body,
   color: #4338ca;
 }
 
+.avatar.cue {
+  background: #fff2d6;
+  color: #8a4b00;
+}
+
 .avatar.pending-identity {
   background: #f1f5f9;
   color: #64748b;
@@ -2145,6 +2150,11 @@ body,
 :root[data-theme="dark"] .avatar.hark {
   background: rgba(99, 102, 241, 0.22);
   color: #a5b4fc;
+}
+
+:root[data-theme="dark"] .avatar.cue {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
 }
 
 :root[data-theme="dark"] .avatar.custom {

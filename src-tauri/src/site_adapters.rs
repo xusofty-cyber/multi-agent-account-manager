@@ -144,6 +144,91 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       async_agent: true,
     },
     SiteAdapterConfig {
+      id: "cue".to_string(),
+      name: "Cue · Manus".to_string(),
+      host_patterns: svec(&["manus.im", "*.manus.im", "cue.im", "*.cue.im"]),
+      composer_selectors: svec(&[
+        ".chat-input-editor [contenteditable=\"true\"]",
+        ".chat-input-editor .ProseMirror[contenteditable=\"true\"]",
+        ".chat-input-editor [role=\"textbox\"]",
+        "[data-testid*=\"chat-input\" i] [contenteditable=\"true\"]",
+        "textarea[placeholder*=\"Cue\"]",
+        "textarea[aria-label*=\"Cue\"]",
+        "textarea",
+        "[contenteditable=\"true\"][role=\"textbox\"]",
+        "[contenteditable=\"true\"]",
+      ]),
+      send_button_selectors: svec(&[
+        ".chat-input-editor button[aria-label*=\"Send\" i]",
+        ".chat-input-editor button[title*=\"Send\" i]",
+        ".chat-input-editor button[aria-label*=\"发送\"]",
+        ".chat-input-editor button[title*=\"发送\"]",
+        "button[aria-label*=\"发送\"]",
+        "button[aria-label*=\"Send\" i]",
+        "button[data-testid*=\"send\" i]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        ".chat-input-editor button[aria-label*=\"Stop\" i]",
+        ".chat-input-editor button[aria-label*=\"停止\"]",
+        "button[aria-label*=\"停止\"]",
+        "button[aria-label*=\"Stop\" i]",
+        "button[data-testid*=\"stop\" i]",
+        "[aria-busy=\"true\"]",
+      ]),
+      message_list_selectors: svec(&[
+        "[data-chat-message-list]",
+        "[data-chat-message-list] [data-event-id]",
+        "[data-testid*=\"message-list\" i]",
+        "[data-testid*=\"chat-messages\" i]",
+        "[id*=\"session-content\" i]",
+      ]),
+      assistant_message_selectors: svec(&[
+        "[data-chat-message-list] [data-event-id]",
+        "[data-event-id]",
+        ".chat-message-body",
+        "[data-message-author-role=\"assistant\"]",
+        "[data-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: svec(&[
+        "button[aria-label*=\"New task\" i]",
+        "button[title*=\"New task\" i]",
+        "button[data-testid*=\"new-task\" i]",
+        "button[aria-label*=\"新任务\"]",
+        "button[title*=\"新任务\"]",
+        "button[aria-label=\"创建\"]",
+        "button[aria-label*=\"New chat\" i]",
+        "button[aria-label*=\"新对话\"]",
+      ]),
+      new_chat_url: None,
+      thread_url_patterns: svec(&["/app/agents/", "/agents/", "/c/"]),
+      transient_status_words: svec(&[
+        "正在思考",
+        "思考中",
+        "正在搜索",
+        "搜索中",
+        "正在处理",
+        "处理中",
+        "正在执行",
+        "执行中",
+        "正在工作",
+        "工作中",
+        "生成中",
+        "Thinking",
+        "Searching",
+        "Working",
+      ]),
+      chat_api_patterns: svec(&[
+        "/user.v1.SubscriptionService/",
+        "/agents.v1.",
+        "/chat",
+        "/session",
+      ]),
+      prefer_enter_submit: true,
+      async_agent: true,
+    },
+    SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
       host_patterns: svec(&["*"]),
@@ -638,6 +723,10 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "sub.muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "app.hark.com").id, "hark");
+    assert_eq!(resolve_adapter_for_host(&dir, "cue.im").id, "cue");
+    assert_eq!(resolve_adapter_for_host(&dir, "app.cue.im").id, "cue");
+    assert_eq!(resolve_adapter_for_host(&dir, "manus.im").id, "cue");
+    assert_eq!(resolve_adapter_for_host(&dir, "app.manus.im").id, "cue");
     assert_eq!(resolve_adapter_for_host(&dir, "unknown.example.org").id, "generic");
     let _ = fs::remove_dir_all(&dir);
   }

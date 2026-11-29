@@ -10,11 +10,12 @@
 | --- | --- | --- |
 | **Muse · Meta** | 已启用 | 独立会话隔离、邮箱识别、额度明细与额外额度同步、Space 预览 |
 | **Hark** | 已启用 | 独立会话隔离、邮箱识别、每日/每月双上限额度同步 |
+| **Cue · Manus** | 已启用 | 独立会话隔离、Cue 账户登录、周额度与附加积分同步 |
 | **外部 API / CLI Agent** | 群聊可用（桌面端） | 支持接入 OpenAI 兼容 API 与本地 CLI 工具参与混合群聊 |
 
 - **原生级多账号隔离**：macOS 与 iOS（iOS 17+）使用独立 UUID `WKWebsiteDataStore`，Windows 使用独立 WebView2 `UserDataFolder`，Android 使用独立 WebView `MULTI_PROFILE`。
 - **多账号群聊协作（桌面端）**：
-  - 支持创建/编辑/删除群聊，接入 Muse、Hark 与外部 OpenAI 兼容 API / 本地 CLI Agent 同群协作。
+  - 支持创建/编辑/删除群聊，接入 Muse、Hark、Cue 与外部 OpenAI 兼容 API / 本地 CLI Agent 同群协作。
   - 支持 **并行讨论**、**评审流**、**A2A 接力** 三种协作模式，支持 `@成员`、`@渠道` 与 `@全体` 点名路由；按渠道自动选号时基于剩余额度智能选择并支持失败自动冷却切换。
   - 支持 **共享上下文 & 技能（Skills）**、**成员角色设定**、**沉淀本轮结论**、**新建话题**、**站点选择器适配器自定义覆盖** 等进阶编排能力。
 - **多端端到端加密同步（四端互通）**：
@@ -49,9 +50,10 @@
 
 ### 2. 导入 Cookie 登录（解决 Google OAuth 无法内嵌登录）
 
-1. **两种 Cookie 导入方式的区别（Muse · Meta）**：
+1. **Cookie 导入方式的平台说明**：
    - **仅导入 `muse.ai` 的 Cookie**（如复制 `Cookie:` 请求头或仅导出 `muse.ai` 单域）：可以**正常登录使用 Muse 对话、Space 与同步额度**；但由于 `muse.ai` 页面本身不返回邮箱且缺少 `.meta.com` 凭据，**无法自动识别邮箱**（Muse 设置里点「Meta 账户」也会处于未登录状态）。此时账号会显示为「已登录账号」，可在新增时填写备注名，或点击卡片下方的 **「手动改名」** 自行命名。
    - **同时导入 `muse.ai` + `meta.com` 的 Cookie（推荐）**：不仅能正常使用 Muse，应用还会**自动从 Meta 账户中心（`accountscenter.meta.com`）识别并更新真实邮箱**，点开「Meta 账户」也会保持已登录状态。
+   - **Cue · Manus**：每个 Cue 账号使用独立 WebView2/WKWebView 数据目录。Cue 桌面客户端的代理工作区由本地渲染器承载，应用使用同一账户体系的可访问 Web 工作区 `manus.im/app/agents`，登录入口为 `manus.im/login`。如果使用 Cookie 导入，应同时包含 `manus.im` 与 `.manus.im` 域，尤其是 `api.manus.im` 的 `session_id` 和 `device_identity`；应用会接收 Cue 返回的周额度、附加积分和套餐信息。
 2. **多域名 Cookie 导出方法**：推荐使用 Chrome 插件 **Get cookies.txt LOCALLY**，点击 **Export All Cookies**（或在 `muse.ai` 与 `accountscenter.meta.com` 页面分别点右上角 **Copy** 后上下拼接）得到 Netscape `cookies.txt` 或 JSON 数组后直接粘贴；应用会自动过滤，只导入当前服务允许域名（`.muse.ai`、`.meta.com` 等）的 Cookie，无需担心混入其他网站。
 3. **导入操作入口**：点击服务栏右上角 **「+ 新增」**，在 **「导入 Cookie（可选）」** 中粘贴后点击 **「创建并打开」** 即可直接进入已登录状态；也可在已有账号的 **「账号设置（编辑图标）」** 中粘贴并点击 **「导入 Cookie」** 覆盖更新。
 

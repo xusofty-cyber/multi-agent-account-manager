@@ -106,7 +106,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     if (location.protocol !== 'https:') return;
     if (window !== window.top) return;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com');
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im');
     const origFetch = window.fetch;
     const authCheck = window.__maamAuthCheck || {
       status: 'unknown',
@@ -167,8 +167,8 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     };
     const BAD_EMAIL_RE = /^(?:support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
     const EMAIL_STRICT_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
-    const PROVIDER_EMAIL_RE = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|meta\.com|facebook\.com)$/i;
-    const BAD_NAME_RE = /^(?:Meta|Muse|Hark|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
+    const PROVIDER_EMAIL_RE = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
+    const BAD_NAME_RE = /^(?:Meta|Muse|Hark|Cue|Manus|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
     const isGoodEmail = (s) => {
       if (typeof s !== 'string') return false;
       const clean = s.trim().toLowerCase();
@@ -305,8 +305,67 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       }
       return null;
     };
+    const mapCueSub = (node) => {
+      if (!(initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im'))) return null;
+      if (!node || typeof node !== 'object') return null;
+      const toNumber = (value) => {
+        if (typeof value === 'bigint') return Number(value);
+        if (typeof value === 'number' && Number.isFinite(value)) return value;
+        if (typeof value === 'string' && value.trim() !== '') {
+          const parsed = Number(value);
+          return Number.isFinite(parsed) ? parsed : null;
+        }
+        return null;
+      };
+      const limit = toNumber(node.limitCredits ?? node.limit_credits);
+      const used = toNumber(node.usedCredits ?? node.used_credits);
+      const reserved = toNumber(node.reservedCredits ?? node.reserved_credits) ?? 0;
+      const remaining = toNumber(node.remainingCredits ?? node.remaining_credits);
+      const weeklyRemaining = toNumber(node.weeklyRemainingCredits ?? node.weekly_remaining_credits);
+      if (limit === null && used === null && remaining === null) return null;
+      const membership = node.membership && typeof node.membership === 'object' ? node.membership : {};
+      const planKey = typeof membership.planKey === 'string'
+        ? membership.planKey
+        : (typeof membership.plan_key === 'string' ? membership.plan_key : '');
+      const planName = /agents_200_/.test(planKey) ? 'Max'
+        : /agents_100_/.test(planKey) ? 'Pro'
+        : /agents_20_/.test(planKey) ? 'Plus'
+        : (membership.source && membership.source !== 'none' ? '付费版' : '免费版');
+      const usedPct = limit !== null && limit > 0 && used !== null
+        ? Math.max(0, Math.min(100, Math.round(((used + reserved) / limit) * 100)))
+        : null;
+      const creditedRemaining = weeklyRemaining !== null ? weeklyRemaining : remaining;
+      const planRemaining = creditedRemaining !== null
+        ? creditedRemaining
+        : (limit !== null && used !== null ? Math.max(0, limit - used - reserved) : null);
+      const planValue = planRemaining !== null
+        ? ('剩余 ' + Math.round(planRemaining) + (limit !== null && limit > 0 ? ' / ' + Math.round(limit) : ''))
+        : (usedPct !== null ? ('已使用 ' + usedPct + '%') : '已同步');
+      const rawWindowEnd = toNumber(node.windowEndMs ?? node.window_end_ms);
+      const resetsAt = rawWindowEnd && rawWindowEnd > 1000000000
+        ? new Date(rawWindowEnd).toLocaleString()
+        : null;
+      const extraTotal = toNumber(node.additionalTotalCredits ?? node.additional_total_credits);
+      const extraRemaining = toNumber(node.additionalRemainingCredits ?? node.additional_remaining_credits);
+      return {
+        planLabel: planName + ' · 周额度',
+        planValue,
+        planSubtext: resetsAt ? ('将在 ' + resetsAt + ' 重置') : null,
+        planUsedPercent: usedPct,
+        extraLabel: extraTotal !== null && extraTotal > 0 ? '附加积分' : null,
+        extraValue: extraTotal !== null && extraTotal > 0
+          ? ('剩余 ' + Math.round(extraRemaining ?? 0) + ' / ' + Math.round(extraTotal))
+          : null,
+        extraSubtext: extraTotal !== null && extraTotal > 0 ? '附加积分不随周额度重置' : null,
+        extraUsedPercent: extraTotal !== null && extraTotal > 0
+          ? Math.max(0, Math.min(100, Math.round((((extraTotal - (extraRemaining ?? 0)) / extraTotal) * 100))))
+          : null
+      };
+    };
     const mapSub = (node) => {
       if (!node || typeof node !== 'object') return null;
+      const cueRes = mapCueSub(node);
+      if (cueRes) return cueRes;
       const harkRes = mapHarkSub(node);
       if (harkRes) return harkRes;
       const s = (node.subscription && typeof node.subscription === 'object' && node.subscription.usage)
@@ -777,9 +836,9 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           nextSkipSub = true;
         }
       }
-      const remCredits = node.remaining_credits ?? node.credits_remaining ?? node.credit_balance ?? node.quota_remaining;
+      const remCredits = node.remaining_credits ?? node.remainingCredits ?? node.credits_remaining ?? node.creditsRemaining ?? node.credit_balance ?? node.creditBalance ?? node.quota_remaining ?? node.quotaRemaining;
       if (typeof remCredits === 'number' && Number.isFinite(remCredits)) {
-        const total = node.total_credits ?? node.monthly_limit ?? node.quota_limit;
+        const total = node.total_credits ?? node.totalCredits ?? node.monthly_limit ?? node.monthlyLimit ?? node.quota_limit ?? node.quotaLimit;
         if (typeof total === 'number' && total > 0) {
           const pct = Math.max(0, Math.min(100, Math.round((remCredits / total) * 100)));
           setQuota('剩余 ' + remCredits + '/' + total, pct);
@@ -812,7 +871,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           recordApiName(nm[1]);
         }
       }
-      if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|UNLIMITED|email|credits|allowance|balance|usage|tokens|billing|subscription|harkTokens|dailyLimit|dailyUsed|poolLimit|poolUsed|dailyResetsAt|poolResetsAt|meters|displayName|display_name/i.test(txt)) return;
+      if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|remainingCredits|limitCredits|usedCredits|reservedCredits|windowEndMs|credit_balance|out_of_credits|UNLIMITED|email|credits|allowance|balance|usage|tokens|billing|subscription|harkTokens|dailyLimit|dailyUsed|poolLimit|poolUsed|dailyResetsAt|poolResetsAt|meters|displayName|display_name/i.test(txt)) return;
       try {
         inspectNode(JSON.parse(txt), 0, false);
         return;
@@ -839,6 +898,12 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               try {
                 const parsedUrl = new URL(reqUrl || '', location.origin);
                 if (parsedUrl.origin === location.origin && parsedUrl.pathname.startsWith('/api/')) {
+                  reqPath = parsedUrl.pathname;
+                } else if (
+                  (initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im')) &&
+                  parsedUrl.hostname === 'api.manus.im' &&
+                  parsedUrl.pathname.startsWith('/user.v1.')
+                ) {
                   reqPath = parsedUrl.pathname;
                 }
               } catch (_) {}
@@ -869,6 +934,10 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                     reqPath === '/api/auth/check' ||
                     reqPath === '/api/profile' ||
                     reqPath === '/api/billing/summary' ||
+                    reqPath === '/user.v1.UserService/UserInfo' ||
+                    reqPath === '/user.v1.SubscriptionService/GetAgentsAvailableCredits' ||
+                    reqPath === '/user.v1.SubscriptionService/GetAgentsMembership' ||
+                    reqPath === '/user.v1.SubscriptionService/SyncAgentsSubscription' ||
                     reqPath.startsWith('/api/messages') ||
                     reqPath.startsWith('/api/chat'))
                 ) {
@@ -1099,7 +1168,7 @@ const DOM_PAINT_READY_JS: &str = r#"(() => {
     const isLoadingOnlyText = (t) => {
       const s = (t || '').trim();
       if (!s) return true;
-      return /^(loading|加载中|正在加载|请稍候|please wait|\.{1,3}|meta|muse|hark)$/i.test(s);
+      return /^(loading|加载中|正在加载|请稍候|please wait|\.{1,3}|meta|muse|hark|cue|manus)$/i.test(s);
     };
 
     let domReady = false;
@@ -1212,12 +1281,19 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
     const path = (location.pathname || '').toLowerCase();
     const isPrimary =
       host === 'muse.ai' || host.endsWith('.muse.ai') ||
-      host === 'app.hark.com' || host.endsWith('.hark.com');
+      host === 'app.hark.com' || host.endsWith('.hark.com') ||
+      host === 'cue.im' || host.endsWith('.cue.im') ||
+      host === 'manus.im' || host.endsWith('.manus.im');
     const isMetaAccountCenter = host === 'accountscenter.meta.com';
     const isExternalLoginHost =
       host === 'meta.com' || host.endsWith('.meta.com') ||
       host === 'facebook.com' || host.endsWith('.facebook.com') ||
-      host === 'appleid.apple.com';
+      host === 'appleid.apple.com' ||
+      host === 'login.microsoftonline.com' || host.endsWith('.login.microsoftonline.com') ||
+      host === 'login.microsoft.com' || host.endsWith('.login.microsoft.com') ||
+      host === 'login.live.com' || host.endsWith('.login.live.com') ||
+      host === 'account.live.com' || host.endsWith('.account.live.com') ||
+      host === 'signup.live.com' || host.endsWith('.signup.live.com');
     const makeLoggedOut = (staleSession = false) => {
       window.__maamQuota = null;
       window.__maamQuotaDetail = null;
@@ -1338,7 +1414,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
       return makeLoggedOut(false);
     }
     const bodyText = (document.body && document.body.innerText) || '';
-    if (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText)) {
+    if (!hasChatComposer && /登录或创建账户|登录或注册|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|使用 Google 登录|Sign in with Google|使用 Microsoft 登录|Sign in with Microsoft|使用 Apple 登录|Sign in with Apple|Continue with email|使用邮箱继续|通过通行密钥继续|Continue with passkey|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText)) {
       return makeLoggedOut(false);
     }
     if (host.endsWith('hark.com') && bodyText.trim() === 'Unauthorized') {
@@ -1588,7 +1664,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
     }
 
     const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
-    const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|meta\.com|facebook\.com)$/i;
+    const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
     const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
     const candidates = [];
     const pushRawEmails = (raw) => {
@@ -1605,7 +1681,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
           window.__maamNextFLen = nfLen;
           const nfEmails = [];
           let nfName = window.__maamNextFName || '';
-          const badNameRe = /^(?:Meta|Muse|Hark|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
+          const badNameRe = /^(?:Meta|Muse|Hark|Cue|Manus|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
           const keyedEmailRe = /\\?"(?:email|user_email|userEmail|contact_email|contactEmail|primary_email|primaryEmail|email_address|emailAddress|billing_email|billingEmail|customer_email|customerEmail|login_email|loginEmail|account_email|accountEmail|verified_email|verifiedEmail|display_label|displayLabel|contact_point|contactPoint)\\?"\s*:\s*\\?"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\\?"/g;
           const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"([^"\\]{2,60})\\?"/g;
           for (let i = 0; i < nfLen; i++) {
@@ -2347,7 +2423,7 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
     const stripBaselineTail = (raw) => {
       let s = (raw || '').trim();
       for (let k = 0; k < 6; k++) {
-        const next = s.replace(/(?:\r?\n|\s|^)(?:\d{1,2}:\d{2}|Muse|Hark|已阅读|已发送|已连接|空闲中|复制|Copy)$/i, '').trim();
+        const next = s.replace(/(?:\r?\n|\s|^)(?:\d{1,2}:\d{2}|Muse|Hark|Cue|Manus|已阅读|已发送|已连接|空闲中|复制|Copy)$/i, '').trim();
         if (next === s) break;
         s = next;
       }
@@ -2826,14 +2902,14 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
     const extraWords = Array.isArray(adapter.transientStatusWords)
       ? adapter.transientStatusWords.map((w) => String(w || '').trim()).filter(Boolean)
       : [];
-    const extraIdleRe = /^(?:空闲中|已连接|已阅读|消息|Idle|Connected|Hark|Muse)$/i;
+    const extraIdleRe = /^(?:空闲中|已连接|已阅读|消息|Idle|Connected|Hark|Muse|Cue|Manus)$/i;
     let statusBusy = false;
     let progressText = '';
-    const isIdleOnlyStatus = (s) => /^(?:(?:Muse|Hark|空闲中|已连接|已阅读|消息|Idle|Connected)[….\s]*)+$/i.test((s || '').trim());
+    const isIdleOnlyStatus = (s) => /^(?:(?:Muse|Hark|Cue|Manus|空闲中|已连接|已阅读|消息|Idle|Connected)[….\s]*)+$/i.test((s || '').trim());
     const isTransientStatusText = (s) => {
       const t = (s || '').trim();
       if (!t) return false;
-      if (extraWords.some((w) => t === w || t === ('Muse\n' + w) || t === ('Hark\n' + w))) {
+      if (extraWords.some((w) => t === w || t === ('Muse\n' + w) || t === ('Hark\n' + w) || t === ('Cue\n' + w) || t === ('Manus\n' + w))) {
         return true;
       }
       return /^(?:(?:Muse|Hark)[ \t\r\n]+(?:正在[\u4e00-\u9fa5]{1,10}|[\u4e00-\u9fa5]{1,8}中|已连接|已阅读|消息|Thinking|Warming\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\s]*|(?:Muse|Hark)[ \t\r\n]*|(?:正在预热|预热中|空闲中|已连接|连接中|正在连接|仍在发送中|发送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜索网页|正在联网搜索|搜索中|正在检索|检索中|正在回复|回复中|正在分析|分析中|正在查询|查询中|正在处理|处理中|正在生成|生成中|正在准备|准备中|加载中|待命中|已阅读|消息|Thinking|Warming\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\s]*)+$/i.test(t);
@@ -2988,7 +3064,7 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
     const stripTailLite = (raw) => {
       let s = (raw || '').trim();
       for (let k = 0; k < 6; k++) {
-        const next = s.replace(/(?:\r?\n|\s|^)(?:\d{1,2}:\d{2}|Muse|Hark|已阅读|已发送|已连接|空闲中|复制|Copy)$/i, '').trim();
+        const next = s.replace(/(?:\r?\n|\s|^)(?:\d{1,2}:\d{2}|Muse|Hark|Cue|Manus|已阅读|已发送|已连接|空闲中|复制|Copy)$/i, '').trim();
         if (next === s) break;
         s = next;
       }
@@ -3530,11 +3606,11 @@ fn build_group_sync_latest_js(adapter: &SiteAdapterConfig, raw_user_content: &st
     const extraWords = Array.isArray(adapter.transientStatusWords)
       ? adapter.transientStatusWords.map((w) => String(w || '').trim()).filter(Boolean)
       : [];
-    const isIdleOnlyStatus = (s) => /^(?:(?:Muse|Hark|空闲中|已连接|已阅读|消息|Idle|Connected)[….\s]*)+$/i.test((s || '').trim());
+    const isIdleOnlyStatus = (s) => /^(?:(?:Muse|Hark|Cue|Manus|空闲中|已连接|已阅读|消息|Idle|Connected)[….\s]*)+$/i.test((s || '').trim());
     const isTransientStatusText = (s) => {
       const t = (s || '').trim();
       if (!t) return false;
-      if (extraWords.some((w) => t === w || t === ('Muse\n' + w) || t === ('Hark\n' + w))) {
+      if (extraWords.some((w) => t === w || t === ('Muse\n' + w) || t === ('Hark\n' + w) || t === ('Cue\n' + w) || t === ('Manus\n' + w))) {
         return true;
       }
       return /^(?:(?:Muse|Hark)[ \t\r\n]+(?:正在[\u4e00-\u9fa5]{1,10}|[\u4e00-\u9fa5]{1,8}中|已连接|已阅读|消息|Thinking|Warming\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\s]*|(?:Muse|Hark)[ \t\r\n]*|(?:正在预热|预热中|空闲中|已连接|连接中|正在连接|仍在发送中|发送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜索网页|正在联网搜索|搜索中|正在检索|检索中|正在回复|回复中|正在分析|分析中|正在查询|查询中|正在处理|处理中|正在生成|生成中|正在准备|准备中|加载中|待命中|已阅读|消息|Thinking|Warming\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\s]*)+$/i.test(t);
@@ -7161,6 +7237,10 @@ impl SessionManager {
                     if let Ok(u) = Url::parse("https://app.hark.com/login") {
                       let _ = wv.navigate(u);
                     }
+                  } else if key.provider_id.is_cue() {
+                    if let Ok(u) = Url::parse("https://manus.im/login?redirectUrl=%2Fapp%2Fagents") {
+                      let _ = wv.navigate(u);
+                    }
                   }
                 }
               } else if !probe.page_error.is_empty() {
@@ -7894,6 +7974,8 @@ impl SessionManager {
 
     if provider_spec.info.id.is_hark() {
       builder = builder.background_color(tauri::webview::Color(23, 29, 47, 255));
+    } else if provider_spec.info.id.is_cue() {
+      builder = builder.background_color(tauri::webview::Color(248, 248, 247, 255));
     }
 
     builder
@@ -9572,6 +9654,10 @@ impl SessionManager {
                 }
               } else if key.provider_id.is_hark() {
                 if let Ok(u) = Url::parse("https://app.hark.com/login") {
+                  let _ = main_wv.navigate(u);
+                }
+              } else if key.provider_id.is_cue() {
+                if let Ok(u) = Url::parse("https://manus.im/login?redirectUrl=%2Fapp%2Fagents") {
                   let _ = main_wv.navigate(u);
                 }
               }
@@ -14114,6 +14200,9 @@ mod tests {
   #[test]
   fn builtin_provider_navigation_policy() {
     let muse = resolve_provider(&ProviderId::muse()).unwrap();
+    let cue = resolve_provider(&ProviderId::cue()).unwrap();
+    assert_eq!(cue.info.entry_url, "https://manus.im/login?redirectUrl=%2Fapp%2Fagents");
+    assert_eq!(cue.info.homepage_url, "https://manus.im/app/agents");
     let google_oauth = Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
     assert_eq!(
       classify_top_level_url(&muse, &google_oauth, false),
@@ -14137,6 +14226,26 @@ mod tests {
     let space_worker = Url::parse("https://app.meta-agents-apps.workers.dev/").unwrap();
     assert_eq!(
       classify_top_level_url(&muse, &space_worker, false),
+      NavigationDecision::AllowHttps
+    );
+    let cue_login = Url::parse("https://cue.im/login").unwrap();
+    let cue_workspace = Url::parse("https://manus.im/app/agents").unwrap();
+    assert_eq!(
+      classify_top_level_url(&cue, &cue_login, false),
+      NavigationDecision::AllowHttps
+    );
+    assert_eq!(
+      classify_top_level_url(&cue, &cue_workspace, false),
+      NavigationDecision::AllowHttps
+    );
+    let cue_api = Url::parse("https://api.manus.im/user.v1.UserService/UserInfo").unwrap();
+    assert_eq!(
+      classify_top_level_url(&cue, &cue_api, false),
+      NavigationDecision::AllowHttps
+    );
+    let microsoft_login = Url::parse("https://login.microsoftonline.com/common/oauth2/v2.0/authorize").unwrap();
+    assert_eq!(
+      classify_top_level_url(&cue, &microsoft_login, false),
       NavigationDecision::AllowHttps
     );
   }
