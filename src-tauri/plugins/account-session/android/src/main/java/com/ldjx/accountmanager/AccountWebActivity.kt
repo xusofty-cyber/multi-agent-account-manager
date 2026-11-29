@@ -192,6 +192,24 @@ class AccountWebActivity : AppCompatActivity() {
                   }
                   return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
                 };
+                const formatResetAt = (value) => {
+                  if (value === null || value === undefined || value === '') return null;
+                  let ms = null;
+                  if (typeof value === 'number' && Number.isFinite(value)) {
+                    ms = value > 100000000000 ? value : value * 1000;
+                  } else if (typeof value === 'string') {
+                    const numeric = Number(value);
+                    ms = Number.isFinite(numeric) && numeric > 1000000000
+                      ? (numeric > 100000000000 ? numeric : numeric * 1000)
+                      : Date.parse(value);
+                  }
+                  if (!Number.isFinite(ms)) return null;
+                  const d = new Date(ms);
+                  if (Number.isNaN(d.getTime())) return null;
+                  const pad = (n) => String(n).padStart(2, '0');
+                  const hhmm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+                  return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
+                };
                 const mapHarkSub = (node) => {
                   if (!(location.hostname || '').toLowerCase().endsWith('hark.com')) return null;
                   if (!node || typeof node !== 'object') return null;
@@ -298,15 +316,16 @@ class AccountWebActivity : AppCompatActivity() {
                       : qStatus === 'DEPLETED' ? '已用尽'
                       : qStatus === 'LOW' ? '额度偏低'
                       : '额度充足');
-                  let planSubtext = (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim())
+                  const rawResetAt = u.resetsAt ?? u.resets_at;
+                  let planSubtext = formatResetAt(rawResetAt)
+                    || (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim())
                     || (typeof s.status_subtitle === 'string' && s.status_subtitle.trim())
                     || (typeof s.usageRowFooter === 'string' && s.usageRowFooter.trim())
                     || (typeof s.usage_row_footer === 'string' && s.usage_row_footer.trim())
                     || null;
                   if (!planSubtext) {
-                    const rawReset = u.resetsAt ?? u.resets_at;
-                    if (typeof rawReset === 'number' && rawReset > 1000000000) {
-                      const ms = rawReset > 100000000000 ? rawReset : rawReset * 1000;
+                    if (typeof rawResetAt === 'number' && rawResetAt > 1000000000) {
+                      const ms = rawResetAt > 100000000000 ? rawResetAt : rawResetAt * 1000;
                       const d = new Date(ms);
                       if (!Number.isNaN(d.getTime())) {
                         planSubtext = '将在 ' + (d.getMonth() + 1) + '月' + d.getDate() + '日重置';

@@ -766,8 +766,10 @@ function compareAccountAvailability(
   return sb.score - sa.score;
 }
 
-function formatShortResetText(raw: string | null): string {
-  const clean = (raw ?? "").trim();
+function normalizeResetText(raw: string | null): string {
+  const clean = (raw ?? "")
+    .trim()
+    .replace(/(\d{1,2}[:：]\d{2})[:：]\d{2}/g, "$1");
   if (!clean) return "";
   const m = clean.match(/^(?:每周限额将在|周限额重置时间[:：]?|将在)\s*(.+?)\s*$/);
   if (m && m[1]) {
@@ -775,6 +777,83 @@ function formatShortResetText(raw: string | null): string {
     return inner.endsWith("重置") ? inner : `${inner}重置`;
   }
   return clean;
+}
+
+function formatShortResetText(raw: string | null): string {
+  const clean = normalizeResetText(raw);
+  if (!clean || !/(?:\d{1,2}[:：]\d{2}|\b\d{1,2}\s*(?:时|點|点)\s*\d{1,2}\s*分?)/.test(clean)) {
+    return clean;
+  }
+  const timestamp = parseResetTimeMs(raw);
+  if (!Number.isFinite(timestamp)) return clean;
+  const d = new Date(timestamp);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())} 重置`;
+}
+
+function parseResetTimeMs(raw: string | null): number {
+  const clean = normalizeResetText(raw).replace(/重置/g, "").trim();
+  if (!clean) return Number.NEGATIVE_INFINITY;
+
+  const numeric = Number(clean);
+  if (Number.isFinite(numeric) && numeric > 1_000_000_000) {
+    return numeric > 100_000_000_000 ? numeric : numeric * 1000;
+  }
+
+  const now = new Date();
+  const relative = clean.match(/(今天|明天|后天)\s*(\d{1,2})[:：](\d{2})/);
+  if (relative) {
+    const dayOffset = relative[1] === "今天" ? 0 : relative[1] === "明天" ? 1 : 2;
+    return new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + dayOffset,
+      Number(relative[2]),
+      Number(relative[3])
+    ).getTime();
+  }
+
+  const dateMatch = clean.match(
+    /(?:(\d{4})[年/.-])?(\d{1,2})(?:月|[/.-])(\d{1,2})日?(?:\s*[T,，]?\s*(\d{1,2})[:：](\d{2}))?/
+  );
+  if (dateMatch) {
+    const explicitYear = dateMatch[1] ? Number(dateMatch[1]) : null;
+    let year = explicitYear ?? now.getFullYear();
+    const month = Number(dateMatch[2]);
+    const day = Number(dateMatch[3]);
+    const hour = dateMatch[4] ? Number(dateMatch[4]) : 0;
+    const minute = dateMatch[5] ? Number(dateMatch[5]) : 0;
+    let timestamp = new Date(year, month - 1, day, hour, minute).getTime();
+    if (explicitYear === null && timestamp < now.getTime() - 183 * 86_400_000) {
+      year += 1;
+      timestamp = new Date(year, month - 1, day, hour, minute).getTime();
+    }
+    return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
+  }
+
+  const timeOnly = clean.match(/(\d{1,2})[:：](\d{2})/);
+  if (timeOnly) {
+    const timestamp = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      Number(timeOnly[1]),
+      Number(timeOnly[2])
+    ).getTime();
+    return timestamp < now.getTime() ? timestamp + 86_400_000 : timestamp;
+  }
+
+  const parsed = Date.parse(clean);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function compareAccountResetTime(a: AccountRecord, b: AccountRecord): number {
+  const at = parseResetTimeMs(a.quotaDetail?.planSubtext ?? null);
+  const bt = parseResetTimeMs(b.quotaDetail?.planSubtext ?? null);
+  if (at === bt) return 0;
+  if (at === Number.NEGATIVE_INFINITY) return 1;
+  if (bt === Number.NEGATIVE_INFINITY) return -1;
+  return at - bt;
 }
 
 function formatShortExtraText(
@@ -2196,6 +2275,11 @@ function renderMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): st
           <button id="sort-quota-btn" class="toolbar-chip" type="button" title="按剩余可用额度从高到低排序">
             ${ICON_SORT}<span>按额度排序</span>
           </button>
+          ${provider.id === "muse" ? `
+            <button id="sort-reset-btn" class="toolbar-chip" type="button" title="按重置时间从早到晚排序">
+              ${ICON_SORT}<span>按重置时间</span>
+            </button>
+          ` : ""}
         </div>
       `
       : "";
@@ -4676,6 +4760,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ...snapshot,
           notice: "当前已是按可用余量降序排列",
         };
+        rerenderPreservingScroll();
+      }
+      return;
+    }
+    await callCommand("reorder_accounts", {
+      providerId: provider.id,
+      orderedUuids,
+    });
+  });
+
+  document.querySelector("#sort-reset-btn")?.addEventListener("click", async () => {
+    if (provider.id !== "muse" || modal.kind !== "none" || state.conflicts.length > 0) return;
+    const candidates = state.accounts.filter((a) => a.providerId === provider.id);
+    if (candidates.length <= 1) return;
+    if (!candidates.some((a) => Number.isFinite(parseResetTimeMs(a.quotaDetail?.planSubtext ?? null)))) {
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: "暂无可用于排序的重置时间" };
+        rerenderPreservingScroll();
+      }
+      return;
+    }
+    const sorted = [...candidates].sort(compareAccountResetTime);
+    const orderedUuids = sorted.map((a) => a.uuid);
+    const changed = orderedUuids.some((u, idx) => u !== candidates[idx].uuid);
+    if (!changed) {
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: "当前已是按重置时间正序排列" };
         rerenderPreservingScroll();
       }
       return;
