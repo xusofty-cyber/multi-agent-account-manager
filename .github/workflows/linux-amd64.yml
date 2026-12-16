@@ -1,0 +1,63 @@
+name: Build Linux amd64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libpipewire-0.3-dev libwayland-dev libxkbcommon-dev clang
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build deb and AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri -- build --bundles deb,appimage
+
+      - name: Repack deb with ASCII package name and rename artifacts
+        run: |
+          mkdir -p /tmp/out
+          cd src-tauri/target/release/bundle
+          for deb in deb/*.deb; do
+            rm -rf /tmp/pkg
+            dpkg-deb -R "$deb" /tmp/pkg
+            sed -i 's/^Package:.*/Package: multi-agent-account-manager/' /tmp/pkg/DEBIAN/control
+            (cd /tmp/pkg/usr/share/applications && for f in *.desktop; do mv "$f" multi-agent-account-manager.desktop; done)
+            ver=$(basename "$deb" | sed -E 's/.*_([0-9][^_]*)_.*/\1/')
+            dpkg-deb --build --root-owner-group /tmp/pkg "/tmp/out/multi-agent-account-manager_${ver}_amd64.deb"
+          done
+          for ai in appimage/*.AppImage; do
+            ver=$(basename "$ai" | sed -E 's/.*_([0-9][^_]*)_.*/\1/')
+            cp "$ai" "/tmp/out/multi-agent-account-manager_${ver}_x86_64.AppImage"
+          done
+          ls -lh /tmp/out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multi-agent-account-manager-linux-amd64
+          path: /tmp/out/*
+          if-no-files-found: error
