@@ -1,0 +1,13 @@
+{
+  "identifier": "cue-screen-live-local-only",
+  "description": "Grant Cue cloud computer windows only the live-screen lifecycle commands",
+  "local": true,
+  "windows": ["cue-screen-*"],
+  "webviews": ["cue-screen-*"],
+  "permissions": [
+    "core:window:allow-set-title",
+    "allow-restart-cue-screen-live",
+    "allow-keep-cue-screen-live",
+    "allow-stop-cue-screen-live"
+  ]
+}

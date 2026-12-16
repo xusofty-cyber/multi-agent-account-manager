@@ -1,23 +1,21 @@
 package com.ldjx.accountmanager
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
-import android.content.ContentValues
 import android.content.Intent
 import android.content.MutableContextWrapper
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
-import android.provider.MediaStore
 import android.text.TextUtils
 import android.util.Base64
 import android.util.TypedValue
@@ -47,11 +45,13 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
@@ -61,6 +61,8 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.net.URLDecoder
 import java.util.UUID
@@ -70,6 +72,9 @@ import java.util.concurrent.atomic.AtomicLong
 class AccountWebActivity : AppCompatActivity() {
 
     private lateinit var headerTitleView: TextView
+    private lateinit var backBtn: Button
+    private lateinit var refreshBtn: Button
+    private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
     private lateinit var loadingView: ProgressBar
     private lateinit var popupOverlayRoot: LinearLayout
@@ -79,6 +84,9 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var downloadBannerText: TextView
     private lateinit var downloadOpenBtn: Button
     private lateinit var downloadDirBtn: Button
+    private lateinit var fullscreenContainer: FrameLayout
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     private var currentSpec: AndroidAccountSessionSpec? = null
     private var mainWebView: WebView? = null
@@ -89,10 +97,13 @@ class AccountWebActivity : AppCompatActivity() {
     private var closingFromManager: Boolean = false
     private var capturedIdentityHint: String? = null
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingWebPermissionAllowedResources: Array<String>? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private var identityProbeRunnable: Runnable? = null
     private var probeAwaitingConfirm: Boolean = false
     private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val probeExecutor = Executors.newCachedThreadPool()
     private val activeSessionGeneration = AtomicLong(1L)
     private val blobLock = Any()
     private val pendingBlobTokens = HashMap<String, BlobInitMeta>()
@@ -120,14 +131,6 @@ class AccountWebActivity : AppCompatActivity() {
         var totalBytes: Long = 0L,
     )
 
-    private data class SavedDownloadResult(
-        val filename: String,
-        val mimeType: String,
-        val openUri: Uri?,
-        val publicDownloads: Boolean,
-        val fallbackDir: File?,
-    )
-
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -147,7 +150,33 @@ class AccountWebActivity : AppCompatActivity() {
         callback.onReceiveValue(uris)
     }
 
+    private val mediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        val req = pendingWebPermissionRequest ?: return@registerForActivityResult
+        val targetResources = pendingWebPermissionAllowedResources ?: emptyArray()
+        pendingWebPermissionRequest = null
+        pendingWebPermissionAllowedResources = null
+        val granted = targetResources.filter { res ->
+            when (res) {
+                PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> true
+                PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                else -> false
+            }
+        }.toTypedArray()
+        if (granted.isNotEmpty()) {
+            runCatching { req.grant(granted) }.onFailure { runCatching { req.deny() } }
+        } else {
+            runCatching { req.deny() }
+        }
+    }
+
     companion object {
+        private var proxyOwner: java.lang.ref.WeakReference<AccountWebActivity>? = null
+
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
               try {
@@ -156,7 +185,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (window.__maamNetHooked) return;
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com');
+                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -191,6 +220,24 @@ class AccountWebActivity : AppCompatActivity() {
                     return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
                   }
                   return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
+                };
+                const formatResetAt = (value) => {
+                  if (value === null || value === undefined || value === '') return null;
+                  let ms = null;
+                  if (typeof value === 'number' && Number.isFinite(value)) {
+                    ms = value > 100000000000 ? value : value * 1000;
+                  } else if (typeof value === 'string') {
+                    const numeric = Number(value);
+                    ms = Number.isFinite(numeric) && numeric > 1000000000
+                      ? (numeric > 100000000000 ? numeric : numeric * 1000)
+                      : Date.parse(value);
+                  }
+                  if (!Number.isFinite(ms)) return null;
+                  const d = new Date(ms);
+                  if (Number.isNaN(d.getTime())) return null;
+                  const pad = (n) => String(n).padStart(2, '0');
+                  const hhmm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+                  return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
                 };
                 const mapHarkSub = (node) => {
                   if (!(location.hostname || '').toLowerCase().endsWith('hark.com')) return null;
@@ -253,7 +300,7 @@ class AccountWebActivity : AppCompatActivity() {
                     return {
                       planLabel: String(planName),
                       planValue: planVal,
-                      planSubtext: resetsAt ? ('将在 ' + new Date(resetsAt).toLocaleDateString() + ' 重置') : (u.period ? ('周期: ' + u.period) : null),
+                      planSubtext: formatResetAt(resetsAt) || (u.period ? ('周期: ' + u.period) : null),
                       planUsedPercent: usedPct,
                       extraLabel: null,
                       extraValue: null,
@@ -298,15 +345,16 @@ class AccountWebActivity : AppCompatActivity() {
                       : qStatus === 'DEPLETED' ? '已用尽'
                       : qStatus === 'LOW' ? '额度偏低'
                       : '额度充足');
-                  let planSubtext = (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim())
+                  const rawResetAt = u.resetsAt ?? u.resets_at;
+                  let planSubtext = formatResetAt(rawResetAt)
+                    || (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim())
                     || (typeof s.status_subtitle === 'string' && s.status_subtitle.trim())
                     || (typeof s.usageRowFooter === 'string' && s.usageRowFooter.trim())
                     || (typeof s.usage_row_footer === 'string' && s.usage_row_footer.trim())
                     || null;
                   if (!planSubtext) {
-                    const rawReset = u.resetsAt ?? u.resets_at;
-                    if (typeof rawReset === 'number' && rawReset > 1000000000) {
-                      const ms = rawReset > 100000000000 ? rawReset : rawReset * 1000;
+                    if (typeof rawResetAt === 'number' && rawResetAt > 1000000000) {
+                      const ms = rawResetAt > 100000000000 ? rawResetAt : rawResetAt * 1000;
                       const d = new Date(ms);
                       if (!Number.isNaN(d.getTime())) {
                         planSubtext = '将在 ' + (d.getMonth() + 1) + '月' + d.getDate() + '日重置';
@@ -449,7 +497,7 @@ class AccountWebActivity : AppCompatActivity() {
                       p.then((res) => {
                         try {
                           const ct = (res.headers && res.headers.get('content-type')) || '';
-                          if (ct.includes('json') || ct.includes('text')) {
+                          if (!ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
                             res.clone().text().then(inspectText).catch(() => {});
                           }
                           if (reqUrl.includes('/api/messages') && initHost.endsWith('hark.com')) {
@@ -466,7 +514,8 @@ class AccountWebActivity : AppCompatActivity() {
                     };
                   }
                   const OrigWS = window.WebSocket;
-                  if (typeof OrigWS === 'function') {
+                  const skipWsHook = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
+                  if (!skipWsHook && typeof OrigWS === 'function') {
                     window.WebSocket = new Proxy(OrigWS, {
                       construct(target, args, newTarget) {
                         const ws = Reflect.construct(target, args, newTarget);
@@ -478,26 +527,53 @@ class AccountWebActivity : AppCompatActivity() {
                     });
                   }
                 }
-                if (!window.__maamDownloadNameHooked) {
-                  window.__maamDownloadNameHooked = true;
-                  document.addEventListener('click', (ev) => {
-                    try {
-                      const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-                      if (!a) return;
-                      const dl = a.getAttribute('download');
-                      const href = a.href || a.getAttribute('href') || '';
-                      if (dl !== null || href.startsWith('blob:') || href.startsWith('data:')) {
-                        window.__maamLastDownload = { url: href, name: (dl || '').trim(), ts: Date.now() };
-                      }
-                    } catch (_) {}
-                  }, true);
-                }
               } catch (_) {}
             })();
         """
 
         private const val ANDROID_DOWNLOAD_BRIDGE_NAME = "__maamAndroidDownload"
         private const val MAX_BLOB_DOWNLOAD_BYTES = 256L * 1024L * 1024L
+        private const val BLOB_DOWNLOAD_INIT_SCRIPT = """
+            (() => {
+              try {
+                if (window !== window.top || window.__maamBlobDownloads) return;
+                const objectUrls = new Map();
+                const downloads = new Map();
+                window.__maamBlobDownloads = downloads;
+                const createObjectURL = URL.createObjectURL.bind(URL);
+                const revokeObjectURL = URL.revokeObjectURL.bind(URL);
+                URL.createObjectURL = (object) => {
+                  const url = createObjectURL(object);
+                  if (object instanceof Blob) objectUrls.set(url, object);
+                  return url;
+                };
+                URL.revokeObjectURL = (url) => {
+                  objectUrls.delete(String(url));
+                  return revokeObjectURL(url);
+                };
+                const remember = (link) => {
+                  const url = link?.href;
+                  if (!url || !url.startsWith('blob:')) return;
+                  const expiresAt = Date.now() + 15000;
+                  downloads.set(url, { name: link.download, blob: objectUrls.get(url), expiresAt });
+                  setTimeout(() => {
+                    if (downloads.get(url)?.expiresAt === expiresAt) downloads.delete(url);
+                  }, 15000);
+                };
+                const click = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function () {
+                  remember(this);
+                  return click.call(this);
+                };
+                document.addEventListener('click', (event) => {
+                  const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+                  let link = path ? path.find((el) => el instanceof HTMLAnchorElement && el.hasAttribute('href')) : null;
+                  if (!link) link = event.target?.closest?.('a[href]');
+                  if (link instanceof HTMLAnchorElement) remember(link);
+                }, true);
+              } catch (_) {}
+            })();
+        """
 
         private val DOWNLOAD_HINT_EXTENSIONS = setOf(
             "pdf", "zip", "rar", "7z", "tar", "gz", "tgz",
@@ -559,7 +635,7 @@ class AccountWebActivity : AppCompatActivity() {
             return trimmed.ifEmpty { "application/octet-stream" }
         }
 
-        private fun shouldInterceptUrlAsDownload(uri: Uri?, isRedirect: Boolean): Boolean {
+        private fun shouldInterceptUrlAsDownload(uri: Uri?, checkExtension: Boolean): Boolean {
             if (uri == null) return false
             val scheme = uri.scheme?.lowercase().orEmpty()
             if (scheme == "data") return true
@@ -567,8 +643,10 @@ class AccountWebActivity : AppCompatActivity() {
             val queryNames = runCatching { uri.queryParameterNames }.getOrDefault(emptySet())
             if (queryNames.any {
                     it.equals("response-content-disposition", ignoreCase = true) ||
+                        it.equals("content-disposition", ignoreCase = true) ||
                         it.equals("rscd", ignoreCase = true) ||
-                        it.equals("download", ignoreCase = true)
+                        it.equals("download", ignoreCase = true) ||
+                        it.equals("x-amz-signature", ignoreCase = true)
                 }
             ) {
                 return true
@@ -577,7 +655,7 @@ class AccountWebActivity : AppCompatActivity() {
             if (disp.contains("attachment", ignoreCase = true)) {
                 return true
             }
-            if (isRedirect) {
+            if (checkExtension) {
                 val lastSeg = uri.lastPathSegment.orEmpty().lowercase()
                 val ext = lastSeg.substringAfterLast('.', "")
                 if (ext in DOWNLOAD_HINT_EXTENSIONS) {
@@ -602,7 +680,7 @@ class AccountWebActivity : AppCompatActivity() {
             return false
         }
 
-        private const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """
+        private const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + BLOB_DOWNLOAD_INIT_SCRIPT + """
             (() => {
               try {
                 if (!window.__maamHooked) {
@@ -639,7 +717,7 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com'));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com'));
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -689,18 +767,93 @@ class AccountWebActivity : AppCompatActivity() {
                 if (!isPrimary) {
                   return makeLoading();
                 }
-                if (/^\/(login|signin|signup|auth)\b/.test(path)) {
-                  return makeLoggedOut();
+                if (host === 'cue.im' || host.endsWith('.cue.im')) {
+                  const hasCueTok = /(?:^|;\s*)(?:cue_session_id|session_id)=[^;]+/.test(document.cookie || '');
+                  if (path === '/' || path === '') {
+                    if (!hasCueTok) {
+                      location.replace('/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=' + encodeURIComponent('https://cue.im/login-success?desktopAgents=1&agentsScheme=cue'));
+                      return makeLoggedOut();
+                    }
+                    location.replace('/login-success?desktopAgents=1&agentsScheme=cue');
+                    return makeLoading();
+                  }
                 }
-                if (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && hasVisibleLoginInput()) {
+                if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
                   return makeLoggedOut();
                 }
                 const bodyText = (document.body && document.body.innerText) || '';
-                if (!hasChatComposer && /登录或创建账户|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple/i.test(bodyText)) {
-                  return makeLoggedOut();
+                const isDomLoginSuspected =
+                  (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && hasVisibleLoginInput()) ||
+                  (!hasChatComposer && /登录或创建账户|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple/i.test(bodyText));
+                if (isDomLoginSuspected) {
+                  if (host.endsWith('muse.ai')) {
+                    const mState = window.__maamMuseAuth || (window.__maamMuseAuth = { status: 'unknown', checkedAt: 0, inflight: false });
+                    const nowMuseTs = Date.now();
+                    if (!mState.inflight && (!mState.checkedAt || nowMuseTs - mState.checkedAt > 8000)) {
+                      mState.inflight = true;
+                      const fetchFn = window.__maamOrigFetch || window.fetch;
+                      fetchFn.call(window, '/api/auth/check', {
+                        method: 'POST',
+                        credentials: 'include',
+                        cache: 'no-store'
+                      }).then(r => {
+                        mState.checkedAt = Date.now();
+                        if (r && (r.status === 401 || r.status === 403)) {
+                          mState.status = 'invalid';
+                        } else if (r && r.ok) {
+                          mState.status = 'ok';
+                        }
+                      }).catch(() => {
+                        mState.checkedAt = Date.now();
+                      }).finally(() => {
+                        mState.inflight = false;
+                      });
+                    }
+                    if (mState.status === 'invalid') {
+                      return makeLoggedOut();
+                    }
+                    if (mState.status !== 'ok') {
+                      return makeLoading();
+                    }
+                  } else {
+                    return makeLoggedOut();
+                  }
                 }
                 if (document.readyState !== 'complete') {
                   return makeLoading();
+                }
+                if (host === 'doubao.com' || host.endsWith('.doubao.com')) {
+                  const dbState = window.__maamDoubaoAuth || (window.__maamDoubaoAuth = { status: 'unknown', checkedAt: 0, inflight: false, name: '', avatar: '' });
+                  const nowTs = Date.now();
+                  if (!dbState.inflight && (!dbState.checkedAt || nowTs - dbState.checkedAt > 8000)) {
+                    dbState.inflight = true;
+                    const fetchFn = window.__maamOrigFetch || window.fetch;
+                    fetchFn.call(window, 'https://www.doubao.com/passport/account/info/v2/?aid=1068172', {
+                      credentials: 'include',
+                      cache: 'no-store'
+                    }).then(r => (r && r.ok ? r.json() : null)).then(j => {
+                      dbState.checkedAt = Date.now();
+                      const uid = j && j.data && j.data.user_id_str ? String(j.data.user_id_str).trim() : '';
+                      if (j && j.message === 'success' && uid) {
+                        dbState.status = 'ok';
+                        dbState.name = String(j.data.screen_name || j.data.name || j.data.mobile || '').trim();
+                        dbState.avatar = String(j.data.avatar_url || '').trim();
+                      } else {
+                        dbState.status = 'invalid';
+                      }
+                    }).catch(() => {
+                      dbState.checkedAt = Date.now();
+                    }).finally(() => {
+                      dbState.inflight = false;
+                    });
+                  }
+                  if (dbState.status === 'invalid') {
+                    return makeLoggedOut();
+                  }
+                  if (dbState.status !== 'ok') {
+                    return makeLoading();
+                  }
+                  return JSON.stringify({ auth: true, loggedOut: false, typed: dbState.name || typed, email: '', avatar: dbState.avatar || '', quotaText: '', quotaPct: null, quotaDetail: '' });
                 }
                 const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms)@/i;
                 const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
@@ -749,6 +902,31 @@ class AccountWebActivity : AppCompatActivity() {
                   }
                   return '';
                 };
+                if ((host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im')) && !window.__maamApiEmail && !window.__maamCueIdInflight) {
+                  window.__maamCueIdInflight = true;
+                  const fetchFn = window.__maamOrigFetch || window.fetch;
+                  const mTok = (document.cookie || '').match(/(?:^|;\s*)(?:cue_session_id|session_id)=([^;]+)/);
+                  const tok = mTok ? decodeURIComponent(mTok[1]).trim() : '';
+                  Promise.resolve(tok ? fetchFn.call(window, 'https://api.manus.im/user.v1.UserService/UserInfo', {
+                    method: 'POST',
+                    credentials: 'include',
+                    cache: 'no-store',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'Connect-Protocol-Version': '1',
+                      'x-product-name': 'manus-agents',
+                      'x-client-type': 'web',
+                      authorization: 'Bearer ' + tok
+                    },
+                    body: '{}'
+                  }) : null).then(r => (r && r.ok ? r.json() : null)).then(j => {
+                    if (j && typeof j.email === 'string' && j.email.includes('@')) {
+                      window.__maamApiEmail = j.email.trim().toLowerCase();
+                    }
+                  }).catch(() => {}).finally(() => {
+                    window.__maamCueIdInflight = false;
+                  });
+                }
                 if ((host === 'muse.ai' || host.endsWith('.muse.ai')) && !window.__maamQuotaInflight && (!window.__maamQuotaFetchedAt || Date.now() - window.__maamQuotaFetchedAt > 90000)) {
                   const tpGlobal = globalThis.TURBOPACK;
                   if (tpGlobal && !Array.isArray(tpGlobal) && typeof tpGlobal.push === 'function') {
@@ -933,6 +1111,7 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        AccountSessionLanguage.init(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
@@ -946,6 +1125,10 @@ class AccountWebActivity : AppCompatActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (customView != null) {
+                        hideFullscreenCustomView()
+                        return
+                    }
                     if (popupWebView != null) {
                         destroyPopupWebView()
                         return
@@ -991,8 +1174,11 @@ class AccountWebActivity : AppCompatActivity() {
     override fun onDestroy() {
         val spec = currentSpec
         cancelDownloadBannerTimer()
+        cancelPendingWebPermissionRequest()
         releaseSessionViews()
+        clearAndroidProxyOverride()
         downloadExecutor.shutdownNow()
+        probeExecutor.shutdownNow()
         AccountSessionCoordinator.detachActivity(this)
         if (!closingFromManager && isFinishing && spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
@@ -1037,8 +1223,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        val backBtn = Button(this).apply {
-            text = "← 账号"
+        backBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
             setOnClickListener {
@@ -1051,7 +1236,6 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         headerTitleView = TextView(this).apply {
-            text = "正在核验会话…"
             setTextColor(Color.parseColor("#191919"))
             textSize = 15f
             maxLines = 1
@@ -1064,8 +1248,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        val refreshBtn = Button(this).apply {
-            text = "刷新"
+        refreshBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
             setOnClickListener {
@@ -1147,8 +1330,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        val closePopupBtn = Button(this).apply {
-            text = "关闭认证"
+        closePopupBtn = Button(this).apply {
             textSize = 12f
             isAllCaps = false
             setOnClickListener {
@@ -1204,7 +1386,6 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         downloadOpenBtn = Button(this).apply {
-            text = "打开"
             textSize = 12f
             isAllCaps = false
             visibility = View.GONE
@@ -1215,7 +1396,6 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         downloadDirBtn = Button(this).apply {
-            text = "下载目录"
             textSize = 12f
             isAllCaps = false
             visibility = View.GONE
@@ -1240,9 +1420,19 @@ class AccountWebActivity : AppCompatActivity() {
         downloadBannerRoot.addView(downloadDirBtn)
         downloadBannerRoot.addView(closeBannerBtn)
 
+        fullscreenContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
         root.addView(column)
         root.addView(popupOverlayRoot)
         root.addView(downloadBannerRoot)
+        root.addView(fullscreenContainer)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val sysBars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
@@ -1277,18 +1467,27 @@ class AccountWebActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
         releaseSessionViews(keepPage = true)
+        if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
-        headerTitleView.text = "正在核验会话…"
+        backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
+        refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
+        closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
+        downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
+        downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads")
+        headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
         loadingView.visibility = View.VISIBLE
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "设备系统 WebView 不支持 MULTI_PROFILE",
+                AccountSessionLanguage.text(
+                    "设备系统 WebView 不支持 MULTI_PROFILE",
+                    "System WebView does not support MULTI_PROFILE",
+                ),
             )
             closingFromManager = true
             finish()
@@ -1296,202 +1495,317 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         val cached = RecentAccountPages.take(this, spec)
-        val wv = cached ?: WebView(MutableContextWrapper(applicationContext))
+        var wv: WebView? = cached
         try {
-            if (cached == null) WebViewCompat.setProfile(wv, spec.uuid)
-            val actualProfile = WebViewCompat.getProfile(wv).name
+            val created = wv ?: WebView(MutableContextWrapper(applicationContext))
+            wv = created
+            if (cached == null) WebViewCompat.setProfile(created, spec.uuid)
+            val actualProfile = WebViewCompat.getProfile(created).name
             if (actualProfile != spec.uuid) {
-                wv.destroy()
+                created.destroy()
                 AccountSessionCoordinator.emitSessionFailed(
                     spec.switchSeq,
                     spec.viewInstanceId,
-                    "Android WebView Profile 核对不匹配，已阻止加载",
+                    AccountSessionLanguage.text(
+                        "Android WebView Profile 核对不匹配，已阻止加载",
+                        "Android WebView profile verification failed",
+                    ),
                 )
                 closingFromManager = true
                 finish()
                 return
             }
+
+            (created.context as MutableContextWrapper).baseContext = this
+            created.visibility = View.INVISIBLE
+            created.isFocusable = false
+            created.isFocusableInTouchMode = false
+            created.setOnTouchListener { _, _ -> !mainInputEnabled }
+
+            configureAccountWebView(
+                wv = created,
+                spec = spec,
+                supportMultipleWindows = true,
+                applyInitialSettings = cached == null,
+                isPopup = false,
+            )
+
+            var mainLoadFailed = false
+            created.webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    if (view !== mainWebView || currentSpec !== spec) return
+                    mainLoadFailed = false
+                    committedAuthority = null
+                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                        view.evaluateJavascript(tzScript, null)
+                    }
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
+                        mainLoadFailed = true
+                        committedAuthority = null
+                    }
+                }
+
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                    if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
+                        mainLoadFailed = true
+                        committedAuthority = null
+                    }
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): Boolean {
+                    val scheme = request.url?.scheme?.lowercase() ?: ""
+                    if (scheme !in setOf("http", "https", "about", "blob", "data")) {
+                        return true
+                    }
+                    if (!request.isForMainFrame) {
+                        return false
+                    }
+                    if (!ownsMainView(view, spec)) return true
+                    return decideMainFrameOverride(view, spec, request, isPopup = false)
+                }
+
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    if (!ownsMainView(view, spec)) return
+                    val boundName = try {
+                        WebViewCompat.getProfile(view).name
+                    } catch (ignored: Throwable) {
+                        ""
+                    }
+                    val uri = Uri.parse(url)
+                    if (boundName != spec.uuid ||
+                        !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+                    ) {
+                        AccountSessionCoordinator.emitSessionFailed(
+                            spec.switchSeq,
+                            spec.viewInstanceId,
+                            AccountSessionLanguage.text(
+                                "顶层页面来源或资料归属核验未通过，已回退管理页",
+                                "Top-level page origin or profile ownership check failed",
+                            ),
+                        )
+                        closeAndFinishFromManager()
+                        return
+                    }
+
+                    committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
+                    AccountSessionCoordinator.emitPageCommitVisible(spec, url)
+                }
+
+                override fun onPageFinished(view: WebView, url: String?) {
+                    if (!ownsMainView(view, spec)) return
+                    val runnable = identityProbeRunnable
+                    if (runnable != null && mainInputEnabled &&
+                        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                        !probeAwaitingConfirm
+                    ) {
+                        uiHandler.removeCallbacks(runnable)
+                        uiHandler.post(runnable)
+                    }
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    if (view === mainWebView && currentSpec === spec) {
+                        AccountSessionCoordinator.emitSessionFailed(
+                            spec.switchSeq,
+                            spec.viewInstanceId,
+                            AccountSessionLanguage.text(
+                                "账号页面已被系统回收，请重新打开",
+                                "Account page was reclaimed by the system. Please reopen.",
+                            ),
+                        )
+                        closeAndFinishFromManager()
+                    }
+                    return true
+                }
+            }
+
+            created.webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?,
+                ): Boolean {
+                    if (!isUserGesture || resultMsg == null || popupWebView != null) {
+                        return false
+                    }
+                    if (!ownsMainView(view, spec)) return false
+                    return createBoundAuthPopup(spec, resultMsg)
+                }
+
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    uiHandler.post { handleWebPermissionRequest(request) }
+                }
+
+                override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                    if (pendingWebPermissionRequest === request) {
+                        pendingWebPermissionRequest = null
+                        pendingWebPermissionAllowedResources = null
+                    }
+                }
+
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    if (view == null) {
+                        callback?.onCustomViewHidden()
+                        return
+                    }
+                    hideFullscreenCustomView()
+                    customView = view
+                    customViewCallback = callback
+                    fullscreenContainer.removeAllViews()
+                    fullscreenContainer.addView(
+                        view,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        ),
+                    )
+                    fullscreenContainer.visibility = View.VISIBLE
+                }
+
+                override fun onHideCustomView() {
+                    hideFullscreenCustomView()
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView,
+                    filePathCallback: ValueCallback<Array<Uri>>,
+                    fileChooserParams: FileChooserParams?,
+                ): Boolean {
+                    if (!ownsMainView(webView, spec)) {
+                        filePathCallback.onReceiveValue(null)
+                        return true
+                    }
+                    cancelPendingFileChooser()
+                    pendingFilePathCallback = filePathCallback
+                    val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    val primaryIntent = runCatching {
+                        fileChooserParams?.createIntent()?.apply {
+                            if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                    }.getOrNull()
+                    if (primaryIntent != null && runCatching { fileChooserLauncher.launch(primaryIntent) }.isSuccess) {
+                        return true
+                    }
+                    val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    if (runCatching { fileChooserLauncher.launch(fallbackIntent) }.isSuccess) {
+                        return true
+                    }
+                    cancelPendingFileChooser()
+                    return false
+                }
+            }
+
+            mainWebView = created
+            mainWebContainer.addView(
+                created,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            val restoredUrl = cached?.url
+            applyAndroidProxyIfNeeded(spec) {
+                if (isDestroyed || isFinishing || !ownsMainView(created, spec)) return@applyAndroidProxyIfNeeded
+                if (restoredUrl == null) {
+                    created.loadUrl(spec.entryUrl)
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                    }
+                    created.onResume()
+                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                        created.evaluateJavascript(tzScript, null)
+                    }
+                    committedAuthority = Uri.parse(restoredUrl).encodedAuthority
+                    AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
+                }
+            }
         } catch (t: Throwable) {
-            wv.destroy()
+            mainWebView = null
+            mainWebContainer.removeAllViews()
+            runCatching { wv?.destroy() }
+            val detail = t.message ?: t.javaClass.simpleName
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "绑定 Android WebView Profile 失败: ${t.message ?: "unknown"}",
+                AccountSessionLanguage.text(
+                    "打开 Android WebView 会话失败: $detail",
+                    "Failed to open Android WebView session: $detail",
+                ),
             )
             closingFromManager = true
             finish()
             return
         }
+    }
 
-        (wv.context as MutableContextWrapper).baseContext = this
-        wv.visibility = View.INVISIBLE
-        wv.isFocusable = false
-        wv.isFocusableInTouchMode = false
-        wv.setOnTouchListener { _, _ -> !mainInputEnabled }
-
-        configureAccountWebView(
-            wv = wv,
-            spec = spec,
-            supportMultipleWindows = true,
-            applyInitialSettings = cached == null,
-            isPopup = false,
-        )
-
-        var mainLoadFailed = false
-        wv.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                if (view !== mainWebView || currentSpec !== spec) return
-                mainLoadFailed = false
-                committedAuthority = null
-                spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                    view.evaluateJavascript(tzScript, null)
-                }
-            }
-
-            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
-                    mainLoadFailed = true
-                    committedAuthority = null
-                }
-            }
-
-            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
-                if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
-                    mainLoadFailed = true
-                    committedAuthority = null
-                }
-            }
-
-            override fun shouldOverrideUrlLoading(
-                view: WebView,
-                request: WebResourceRequest,
-            ): Boolean {
-                val scheme = request.url?.scheme?.lowercase() ?: ""
-                if (scheme !in setOf("http", "https", "about", "blob", "data")) {
-                    return true
-                }
-                if (!request.isForMainFrame) {
-                    return false
-                }
-                if (!ownsMainView(view, spec)) return true
-                val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
-                return decideMainFrameOverride(view, spec, request.url, isRedirect, isPopup = false)
-            }
-
-            override fun onPageCommitVisible(view: WebView, url: String) {
-                if (!ownsMainView(view, spec)) return
-                val boundName = try {
-                    WebViewCompat.getProfile(view).name
-                } catch (ignored: Throwable) {
-                    ""
-                }
-                val uri = Uri.parse(url)
-                if (boundName != spec.uuid ||
-                    !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
-                ) {
-                    AccountSessionCoordinator.emitSessionFailed(
-                        spec.switchSeq,
-                        spec.viewInstanceId,
-                        "顶层页面来源或资料归属核验未通过，已回退管理页",
-                    )
-                    closeAndFinishFromManager()
-                    return
-                }
-
-                committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
-                AccountSessionCoordinator.emitPageCommitVisible(spec, url)
-            }
-
-            override fun onPageFinished(view: WebView, url: String?) {
-                if (!ownsMainView(view, spec)) return
-                val runnable = identityProbeRunnable
-                if (runnable != null && mainInputEnabled &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                    !probeAwaitingConfirm
-                ) {
-                    uiHandler.removeCallbacks(runnable)
-                    uiHandler.post(runnable)
-                }
-            }
-
-            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                if (view === mainWebView && currentSpec === spec) {
-                    AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, "账号页面已被系统回收，请重新打开")
-                    closeAndFinishFromManager()
-                }
-                return true
-            }
+    private fun isSupportedAndroidProxyRule(rule: String): Boolean {
+        if (rule.isEmpty() || rule.any { it.isWhitespace() } || rule.contains('@')) {
+            return false
         }
+        val lower = rule.lowercase()
+        return lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("socks://") ||
+            lower.startsWith("socks4://") ||
+            lower.startsWith("socks5://")
+    }
 
-        wv.webChromeClient = object : WebChromeClient() {
-            override fun onCreateWindow(
-                view: WebView,
-                isDialog: Boolean,
-                isUserGesture: Boolean,
-                resultMsg: Message?,
-            ): Boolean {
-                if (!isUserGesture || resultMsg == null || popupWebView != null) {
-                    return false
-                }
-                if (!ownsMainView(view, spec)) return false
-                return createBoundAuthPopup(spec, resultMsg)
-            }
-
-            override fun onPermissionRequest(request: PermissionRequest) {
-                handleWebPermissionRequest(request)
-            }
-
-            override fun onShowFileChooser(
-                webView: WebView,
-                filePathCallback: ValueCallback<Array<Uri>>,
-                fileChooserParams: FileChooserParams?,
-            ): Boolean {
-                if (!ownsMainView(webView, spec)) {
-                    filePathCallback.onReceiveValue(null)
-                    return true
-                }
-                cancelPendingFileChooser()
-                pendingFilePathCallback = filePathCallback
-                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
-                val primaryIntent = runCatching {
-                    fileChooserParams?.createIntent()?.apply {
-                        if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    }
-                }.getOrNull()
-                if (primaryIntent != null && runCatching { fileChooserLauncher.launch(primaryIntent) }.isSuccess) {
-                    return true
-                }
-                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                    if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                }
-                if (runCatching { fileChooserLauncher.launch(fallbackIntent) }.isSuccess) {
-                    return true
-                }
-                cancelPendingFileChooser()
-                return false
-            }
+    private fun applyAndroidProxyIfNeeded(spec: AndroidAccountSessionSpec, onReady: () -> Unit) {
+        val cleaned = spec.proxyUrl?.trim()?.trimEnd('/').orEmpty()
+        val hasProxySupport = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+        if (cleaned.isEmpty() && !hasProxySupport) {
+            onReady()
+            return
         }
-
-        mainWebView = wv
-        mainWebContainer.addView(
-            wv,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        val restoredUrl = cached?.url
-        if (restoredUrl == null) {
-            wv.loadUrl(spec.entryUrl)
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
+        try {
+            if (cleaned.isEmpty()) {
+                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+                proxyOwner = null
+            } else {
+                check(hasProxySupport && isSupportedAndroidProxyRule(cleaned))
+                val cfg = ProxyConfig.Builder()
+                    .addProxyRule(cleaned)
+                    .addBypassRule("localhost")
+                    .addBypassRule("127.0.0.1")
+                    .addBypassRule("[::1]")
+                    .addBypassRule("tauri.localhost")
+                    .addBypassRule("*.localhost")
+                    .build()
+                proxyOwner = java.lang.ref.WeakReference(this)
+                ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
             }
-            wv.onResume()
-            committedAuthority = Uri.parse(restoredUrl).encodedAuthority
-            AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
+        } catch (_: Throwable) {
+            AccountSessionCoordinator.emitSessionFailed(
+                spec.switchSeq,
+                spec.viewInstanceId,
+                AccountSessionLanguage.text(
+                    "Android WebView 无法应用账号代理",
+                    "Android WebView could not apply the account proxy",
+                ),
+            )
+            closeAndFinishFromManager()
+        }
+    }
+
+    private fun clearAndroidProxyOverride() {
+        if (proxyOwner?.get() !== this) return
+        proxyOwner = null
+        try {
+            ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
+        } catch (_: Throwable) {
         }
     }
 
@@ -1545,8 +1859,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return true
                 }
-                val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
-                return decideMainFrameOverride(view, spec, request.url, isRedirect, isPopup = true)
+                return decideMainFrameOverride(view, spec, request, isPopup = true)
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
@@ -1578,7 +1891,7 @@ class AccountWebActivity : AppCompatActivity() {
                     return
                 }
                 val host = uri.host ?: ""
-                popupDomainLabel.text = "认证域名 · $host"
+                popupDomainLabel.text = AccountSessionLanguage.text("认证域名 · $host", "Sign-in domain · $host")
                 popupOverlayRoot.visibility = View.VISIBLE
                 view.visibility = View.VISIBLE
                 view.isFocusable = true
@@ -1598,7 +1911,14 @@ class AccountWebActivity : AppCompatActivity() {
             }
 
             override fun onPermissionRequest(request: PermissionRequest) {
-                handleWebPermissionRequest(request)
+                uiHandler.post { handleWebPermissionRequest(request) }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                if (pendingWebPermissionRequest === request) {
+                    pendingWebPermissionRequest = null
+                    pendingWebPermissionAllowedResources = null
+                }
             }
         }
 
@@ -1629,7 +1949,7 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val wv = mainWebView ?: return
-        headerTitleView.text = title
+        headerTitleView.text = AccountSessionLanguage.localizeTitle(title)
         loadingView.visibility = View.GONE
         wv.visibility = View.VISIBLE
         wv.isFocusable = true
@@ -1754,6 +2074,7 @@ class AccountWebActivity : AppCompatActivity() {
     fun closeAndFinishFromManager(keepPage: Boolean = false) {
         closingFromManager = true
         releaseSessionViews(keepPage)
+        clearAndroidProxyOverride()
         if (!isFinishing) {
             finish()
         }
@@ -1763,6 +2084,7 @@ class AccountWebActivity : AppCompatActivity() {
         val spec = currentSpec
         closingFromManager = true
         releaseSessionViews(keepPage = true)
+        clearAndroidProxyOverride()
         if (spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
         }
@@ -1772,6 +2094,24 @@ class AccountWebActivity : AppCompatActivity() {
     private fun cancelPendingFileChooser() {
         pendingFilePathCallback?.onReceiveValue(null)
         pendingFilePathCallback = null
+    }
+
+    private fun cancelPendingWebPermissionRequest() {
+        pendingWebPermissionRequest?.let { req ->
+            runCatching { req.deny() }
+        }
+        pendingWebPermissionRequest = null
+        pendingWebPermissionAllowedResources = null
+    }
+
+    private fun hideFullscreenCustomView() {
+        val view = customView ?: return
+        val cb = customViewCallback
+        customView = null
+        customViewCallback = null
+        fullscreenContainer.removeView(view)
+        fullscreenContainer.visibility = View.GONE
+        runCatching { cb?.onCustomViewHidden() }
     }
 
     private fun destroyPopupWebView() {
@@ -1789,7 +2129,8 @@ class AccountWebActivity : AppCompatActivity() {
     private fun releaseSessionViews(keepPage: Boolean = false) {
         val spec = currentSpec
         val view = mainWebView
-        val retain = keepPage && mainInputEnabled && popupWebView == null && committedAuthority != null &&
+        val retain = keepPage && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
+            popupWebView == null && committedAuthority != null &&
             view?.url?.let(Uri::parse)?.encodedAuthority == committedAuthority
         activeSessionGeneration.incrementAndGet()
         cancelAllBlobTransfers()
@@ -1798,6 +2139,8 @@ class AccountWebActivity : AppCompatActivity() {
         committedAuthority = null
         stopIdentityProbeLoop()
         cancelPendingFileChooser()
+        cancelPendingWebPermissionRequest()
+        hideFullscreenCustomView()
         capturedIdentityHint = null
         mainInputEnabled = false
         destroyPopupWebView()
@@ -1839,6 +2182,8 @@ class AccountWebActivity : AppCompatActivity() {
                 allowFileAccess = false
                 allowContentAccess = false
                 mediaPlaybackRequiresUserGesture = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 val cleanUa = sanitizeAndroidUserAgent(userAgentString)
                 if (cleanUa != userAgentString) {
@@ -1855,8 +2200,17 @@ class AccountWebActivity : AppCompatActivity() {
                             "https://*.muse.ai",
                             "https://app.hark.com",
                             "https://*.hark.com",
+                            "https://cue.im",
+                            "https://*.cue.im",
+                            "https://manus.im",
+                            "https://*.manus.im",
                         ),
                     )
+                }
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(wv, BLOB_DOWNLOAD_INIT_SCRIPT, setOf("*"))
                 }
             }
             spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
@@ -1878,23 +2232,56 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun handleWebPermissionRequest(request: PermissionRequest) {
-        val protectedOnly = request.resources
-            ?.filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }
-            ?.toTypedArray()
-        if (!protectedOnly.isNullOrEmpty()) {
-            request.grant(protectedOnly)
-        } else {
-            request.deny()
+        val spec = currentSpec
+        if (spec == null || isFinishing || isDestroyed) {
+            runCatching { request.deny() }
+            return
         }
+        val originTrusted = AccountSessionCoordinator.hostMatchesAllowed(request.origin, spec.allowedHosts)
+        val requested = request.resources ?: emptyArray()
+        val targetResources = ArrayList<String>()
+        for (res in requested) {
+            when (res) {
+                PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> targetResources.add(res)
+                PermissionRequest.RESOURCE_AUDIO_CAPTURE,
+                PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                    if (originTrusted) targetResources.add(res)
+                }
+            }
+        }
+        if (targetResources.isEmpty()) {
+            runCatching { request.deny() }
+            return
+        }
+        val missingPerms = ArrayList<String>()
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in targetResources &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missingPerms.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in targetResources &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missingPerms.add(Manifest.permission.CAMERA)
+        }
+        if (missingPerms.isEmpty()) {
+            runCatching { request.grant(targetResources.toTypedArray()) }
+                .onFailure { runCatching { request.deny() } }
+            return
+        }
+        cancelPendingWebPermissionRequest()
+        pendingWebPermissionRequest = request
+        pendingWebPermissionAllowedResources = targetResources.toTypedArray()
+        mediaPermissionLauncher.launch(missingPerms.toTypedArray())
     }
 
     private fun decideMainFrameOverride(
         view: WebView,
         spec: AndroidAccountSessionSpec,
-        uri: Uri,
-        isRedirect: Boolean,
+        request: WebResourceRequest,
         isPopup: Boolean,
     ): Boolean {
+        val uri = request.url
         val raw = uri.toString()
         if (isPopup && raw == "about:blank") {
             return false
@@ -1902,22 +2289,36 @@ class AccountWebActivity : AppCompatActivity() {
         if (raw == "about:srcdoc") {
             return false
         }
-        if (raw.startsWith("blob:https://", ignoreCase = true)) {
+        if (raw.startsWith("blob:", ignoreCase = true)) {
             val innerUri = runCatching { Uri.parse(raw.substring(5)) }.getOrNull()
             val allowed = AccountSessionCoordinator.hostMatchesAllowed(innerUri, spec.allowedHosts)
-            if (!allowed && isPopup) destroyPopupWebView()
-            return !allowed
+            if (allowed) {
+                handleDownloadRequest(view, spec, raw, null, null, null, isPopup)
+            } else if (isPopup) {
+                destroyPopupWebView()
+            }
+            return true
         }
         if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !spec.allowedHosts.any { it == "*" }) {
             if (isPopup) destroyPopupWebView()
             AccountSessionCoordinator.emitExternalAuthUnavailable(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
+                AccountSessionLanguage.text(
+                    "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
+                    "Google OAuth requires the system browser. Sign in with email/phone or import cookies in Account Settings.",
+                ),
+                raw,
             )
             return true
         }
-        if (shouldInterceptUrlAsDownload(uri, isRedirect)) {
+        val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+        val downloadHint = shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || !allowed)
+        val sourceUrl = if (isPopup && popupOverlayRoot.visibility != View.VISIBLE) mainWebView?.url else view.url
+        val probeAttachment = !allowed && !downloadHint && uri.scheme.equals("https", ignoreCase = true) &&
+            request.method == "GET" && (request.hasGesture() || request.isRedirect || isPopup) &&
+            AccountSessionCoordinator.hostMatchesAllowed(sourceUrl?.let(Uri::parse), spec.allowedHosts)
+        if (downloadHint || probeAttachment) {
             handleDownloadRequest(
                 view = view,
                 spec = spec,
@@ -1926,10 +2327,10 @@ class AccountWebActivity : AppCompatActivity() {
                 contentDisposition = null,
                 mimeType = null,
                 isPopup = isPopup,
+                probeAttachment = probeAttachment,
             )
             return true
         }
-        val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
         if (!allowed && isPopup) {
             destroyPopupWebView()
         }
@@ -1944,22 +2345,22 @@ class AccountWebActivity : AppCompatActivity() {
         contentDisposition: String?,
         mimeType: String?,
         isPopup: Boolean,
+        probeAttachment: Boolean = false,
     ) {
         if (url.isNullOrBlank()) return
         if (currentSpec !== spec || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
             return
         }
         val gen = activeSessionGeneration.get()
-        if (isPopup && popupOverlayRoot.visibility != View.VISIBLE && !url.startsWith("blob:", ignoreCase = true)) {
-            destroyPopupWebView()
-        }
+        val hiddenPopup = isPopup && popupOverlayRoot.visibility != View.VISIBLE
         when {
             url.startsWith("blob:", ignoreCase = true) -> {
                 val defaultName = sanitizeDownloadFilename(
                     parseContentDispositionFilename(contentDisposition),
                     mimeType,
                 )
-                startBlobDownload(view, gen, url, defaultName, mimeType, isPopup)
+                val source = if (hiddenPopup) mainWebView ?: view else view
+                startBlobDownload(source, gen, url, defaultName, mimeType, hiddenPopup && source === view)
             }
             url.startsWith("data:", ignoreCase = true) -> {
                 startDataDownload(gen, url, contentDisposition, mimeType)
@@ -1971,7 +2372,8 @@ class AccountWebActivity : AppCompatActivity() {
                 val profileCookies = runCatching {
                     WebViewCompat.getProfile(view).cookieManager
                 }.getOrNull()
-                val refererUrl = view.url
+                val refererUrl = view.url?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                    ?: mainWebView?.url
                 val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: view.settings.userAgentString
                 startHttpDownload(
                     sessionGen = gen,
@@ -1982,12 +2384,37 @@ class AccountWebActivity : AppCompatActivity() {
                     userAgent = effectiveUa,
                     refererUrl = refererUrl,
                     profileCookieManager = profileCookies,
+                    probeAttachment = probeAttachment,
                 )
             }
             else -> {
-                showDownloadStatus("暂不支持此下载链接协议", canOpen = false, showDir = false, isError = true, autoHide = true)
+                showDownloadStatus(
+                    AccountSessionLanguage.text("暂不支持此下载链接协议", "Unsupported download link protocol"),
+                    canOpen = false, showDir = false, isError = true, autoHide = true,
+                )
             }
         }
+        if (hiddenPopup && (!url.startsWith("blob:", ignoreCase = true) || mainWebView != null)) {
+            uiHandler.post {
+                if (view === popupWebView && popupOverlayRoot.visibility != View.VISIBLE) destroyPopupWebView()
+            }
+        }
+    }
+
+    private fun resolveJavaNetProxy(proxyUrl: String?): Proxy? {
+        val cleaned = proxyUrl?.trim().orEmpty()
+        if (cleaned.isEmpty()) return null
+        return runCatching {
+            val u = Uri.parse(cleaned)
+            val scheme = u.scheme?.lowercase().orEmpty()
+            val host = u.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val port = if (u.port > 0) u.port else return@runCatching null
+            when (scheme) {
+                "http", "https" -> Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port))
+                "socks", "socks4", "socks5" -> Proxy(Proxy.Type.SOCKS, InetSocketAddress(host, port))
+                else -> null
+            }
+        }.getOrNull()
     }
 
     private fun startHttpDownload(
@@ -1999,25 +2426,44 @@ class AccountWebActivity : AppCompatActivity() {
         userAgent: String,
         refererUrl: String?,
         profileCookieManager: android.webkit.CookieManager?,
+        probeAttachment: Boolean,
     ) {
-        showDownloadStatus("正在下载：$initialName…", canOpen = false, showDir = false, isError = false, autoHide = false)
-        downloadExecutor.execute {
+        if (!probeAttachment) {
+            showDownloadStatus(
+                AccountSessionLanguage.text("正在下载：$initialName…", "Downloading $initialName…"),
+                canOpen = false, showDir = false, isError = false, autoHide = false,
+            )
+        }
+        val executor = if (probeAttachment) probeExecutor else downloadExecutor
+        executor.execute {
+            if (sessionGen != activeSessionGeneration.get()) return@execute
             var conn: HttpURLConnection? = null
+            var confirmedDownload = !probeAttachment
             try {
+                val downloadProxy = resolveJavaNetProxy(spec.proxyUrl)
+                check(spec.proxyUrl.isNullOrBlank() || downloadProxy != null) {
+                    AccountSessionLanguage.text("下载无法应用账号代理", "Could not apply the account proxy to the download")
+                }
                 val initialParsed = URL(rawUrl)
                 var currentUrl = initialParsed
-                var activeConn: HttpURLConnection? = null
                 for (hop in 0 until 10) {
+                    if (sessionGen != activeSessionGeneration.get()) return@execute
                     val scheme = currentUrl.protocol.lowercase()
-                    if (scheme != "https" && scheme != "http") {
-                        throw IllegalArgumentException("不支持的下载地址协议")
+                    if (scheme != "https" && (probeAttachment || scheme != "http")) {
+                        throw IllegalArgumentException(AccountSessionLanguage.text("不支持的下载地址协议", "Unsupported download URL protocol"))
                     }
-                    val c = (currentUrl.openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 20_000
+                    val rawConn = if (downloadProxy != null) {
+                        currentUrl.openConnection(downloadProxy)
+                    } else {
+                        currentUrl.openConnection()
+                    }
+                    val connection = (rawConn as HttpURLConnection).apply {
+                        connectTimeout = if (probeAttachment) 8_000 else 20_000
                         readTimeout = 60_000
+                        requestMethod = "GET"
                         instanceFollowRedirects = false
                         if (userAgent.isNotEmpty()) setRequestProperty("User-Agent", userAgent)
-                        if (isSameSiteOrAllowedHost(initialParsed.host, currentUrl.host, spec.allowedHosts)) {
+                        if (!probeAttachment && isSameSiteOrAllowedHost(initialParsed.host, currentUrl.host, spec.allowedHosts)) {
                             profileCookieManager?.getCookie(currentUrl.toString())
                                 ?.takeIf { it.isNotEmpty() }
                                 ?.let { setRequestProperty("Cookie", it) }
@@ -2028,42 +2474,63 @@ class AccountWebActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    val code = c.responseCode
+                    conn = connection
+                    val code = connection.responseCode
                     if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                         code == HttpURLConnection.HTTP_MOVED_TEMP ||
                         code == HttpURLConnection.HTTP_SEE_OTHER ||
                         code == 307 ||
                         code == 308
                     ) {
-                        val loc = c.getHeaderField("Location")
-                        c.disconnect()
-                        if (loc.isNullOrBlank()) throw IllegalStateException("下载重定向缺少目标地址")
+                        val loc = connection.getHeaderField("Location")
+                        connection.disconnect()
+                        conn = null
+                        if (loc.isNullOrBlank()) throw IllegalStateException(AccountSessionLanguage.text("下载重定向缺少目标地址", "Download redirect missing target URL"))
                         currentUrl = URL(currentUrl, loc)
                         continue
                     }
-                    activeConn = c
                     break
                 }
-                conn = activeConn ?: throw IllegalStateException("下载重定向次数过多")
-                val status = conn.responseCode
+                if (sessionGen != activeSessionGeneration.get()) return@execute
+                val response = conn ?: throw IllegalStateException(AccountSessionLanguage.text("下载重定向次数过多", "Too many download redirects"))
+                val status = response.responseCode
                 if (status !in 200..299) {
-                    throw IllegalStateException("服务器返回错误状态（HTTP $status）")
+                    throw IllegalStateException(AccountSessionLanguage.text("服务器返回错误状态（HTTP $status）", "Server error (HTTP $status)"))
                 }
-                val contentDisp = conn.getHeaderField("Content-Disposition")
-                val serverMime = conn.contentType ?: declaredMime
+                val contentDisp = response.getHeaderField("Content-Disposition")
+                val serverMime = response.contentType ?: declaredMime
+                if (probeAttachment &&
+                    !contentDisp?.substringBefore(';')?.trim().equals("attachment", ignoreCase = true) &&
+                    !serverMime?.substringBefore(';')?.trim().equals("application/octet-stream", ignoreCase = true)
+                ) {
+                    return@execute
+                }
                 val rawName = parseContentDispositionFilename(contentDisp)
                     ?: runCatching { URLUtil.guessFileName(currentUrl.toString(), contentDisp, serverMime) }.getOrNull()
                     ?: initialName
                 val finalName = sanitizeDownloadFilename(rawName, serverMime)
                 val finalMime = resolveMimeType(finalName, serverMime)
-                val saved = conn.inputStream.use { input ->
-                    saveStreamToPublicDownloads(finalName, finalMime) { out ->
+                confirmedDownload = true
+                if (probeAttachment) {
+                    uiHandler.post {
+                        if (activeSessionGeneration.get() == sessionGen) {
+                            showDownloadStatus(
+                                AccountSessionLanguage.text("正在下载：$finalName…", "Downloading $finalName…"),
+                                canOpen = false, showDir = false, isError = false, autoHide = false,
+                            )
+                        }
+                    }
+                }
+                val saved = response.inputStream.use { input ->
+                    AndroidDownloads.save(applicationContext, finalName, finalMime) { out ->
                         copyStreamWithCheck(input, out, sessionGen)
                     }
                 }
                 onDownloadCompleted(sessionGen, saved)
             } catch (t: Throwable) {
-                onDownloadFailed(sessionGen, t.message ?: "网络下载失败")
+                if (confirmedDownload) {
+                    onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("网络下载失败", "Network download failed"))
+                }
             } finally {
                 conn?.disconnect()
             }
@@ -2078,7 +2545,10 @@ class AccountWebActivity : AppCompatActivity() {
     ) {
         val commaIdx = dataUrl.indexOf(',')
         if (commaIdx <= 5) {
-            showDownloadStatus("无效的数据下载链接", canOpen = false, showDir = false, isError = true, autoHide = true)
+            showDownloadStatus(
+                AccountSessionLanguage.text("无效的数据下载链接", "Invalid data download link"),
+                canOpen = false, showDir = false, isError = true, autoHide = true,
+            )
             return
         }
         val meta = dataUrl.substring(5, commaIdx)
@@ -2086,7 +2556,10 @@ class AccountWebActivity : AppCompatActivity() {
         val isBase64 = meta.split(';').any { it.trim().equals("base64", ignoreCase = true) }
         val dataMime = meta.substringBefore(';').trim().ifEmpty { declaredMime ?: "application/octet-stream" }
         val fileName = sanitizeDownloadFilename(parseContentDispositionFilename(contentDisposition), dataMime)
-        showDownloadStatus("正在保存：$fileName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+        showDownloadStatus(
+            AccountSessionLanguage.text("正在保存：$fileName…", "Saving $fileName…"),
+            canOpen = false, showDir = false, isError = false, autoHide = false,
+        )
         downloadExecutor.execute {
             try {
                 val bytes = if (isBase64) {
@@ -2095,12 +2568,12 @@ class AccountWebActivity : AppCompatActivity() {
                     URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
                 }
                 val finalMime = resolveMimeType(fileName, dataMime)
-                val saved = saveStreamToPublicDownloads(fileName, finalMime) { out ->
+                val saved = AndroidDownloads.save(applicationContext, fileName, finalMime) { out ->
                     out.write(bytes)
                 }
                 onDownloadCompleted(sessionGen, saved)
             } catch (t: Throwable) {
-                onDownloadFailed(sessionGen, t.message ?: "保存数据失败")
+                onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("保存数据失败", "Failed to save data"))
             }
         }
     }
@@ -2121,7 +2594,10 @@ class AccountWebActivity : AppCompatActivity() {
                 fallbackMime = mimeType?.trim().orEmpty(),
             )
         }
-        showDownloadStatus("正在下载：$defaultName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+        showDownloadStatus(
+            AccountSessionLanguage.text("正在下载：$defaultName…", "Downloading $defaultName…"),
+            canOpen = false, showDir = false, isError = false, autoHide = false,
+        )
         val quotedToken = JSONObject.quote(token)
         val quotedUrl = JSONObject.quote(blobUrl)
         val js = """
@@ -2132,13 +2608,19 @@ class AccountWebActivity : AppCompatActivity() {
               if (!bridge) return;
               (async () => {
                 try {
-                  const last = window.__maamLastDownload;
-                  const hintName = (last && Date.now() - last.ts < 15000 && (!last.url || last.url === blobUrl))
-                    ? (last.name || '')
-                    : '';
-                  const res = await fetch(blobUrl);
-                  if (!res.ok) throw new Error('HTTP ' + res.status);
-                  const blob = await res.blob();
+                  const pending = window.__maamBlobDownloads;
+                  const request = pending?.get(blobUrl);
+                  pending?.delete(blobUrl);
+                  const hintName = request?.name || '';
+                  let blob = request?.blob;
+                  if (!blob) {
+                    const response = await fetch(blobUrl);
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    blob = await response.blob();
+                  }
+                  if (blob.size > $MAX_BLOB_DOWNLOAD_BYTES) {
+                    throw new Error(${JSONObject.quote(AccountSessionLanguage.text("文件超过 256MB 大小限制", "File exceeds 256MB limit"))});
+                  }
                   const mime = blob.type || '';
                   bridge.beginBlobDownload(token, hintName, mime);
                   const chunkSize = 384 * 1024;
@@ -2158,7 +2640,7 @@ class AccountWebActivity : AppCompatActivity() {
                   bridge.finishBlobDownload(token, ${if (isPopup) "true" else "false"});
                 } catch (e) {
                   try {
-                    bridge.failBlobDownload(token, (e && e.message) ? String(e.message) : '读取 Blob 文件失败', ${if (isPopup) "true" else "false"});
+                    bridge.failBlobDownload(token, (e && e.message) ? String(e.message) : ${JSONObject.quote(AccountSessionLanguage.text("读取 Blob 文件失败", "Failed to read blob file"))}, ${if (isPopup) "true" else "false"});
                   } catch (_) {}
                 }
               })();
@@ -2203,12 +2685,15 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 uiHandler.post {
                     if (activeSessionGeneration.get() == meta.generation) {
-                        showDownloadStatus("正在下载：$resolvedName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+                        showDownloadStatus(
+                            AccountSessionLanguage.text("正在下载：$resolvedName…", "Downloading $resolvedName…"),
+                            canOpen = false, showDir = false, isError = false, autoHide = false,
+                        )
                     }
                 }
             } catch (t: Throwable) {
                 tempFile.delete()
-                onDownloadFailed(meta.generation, t.message ?: "无法创建临时下载文件")
+                onDownloadFailed(meta.generation, t.message ?: AccountSessionLanguage.text("无法创建临时下载文件", "Failed to create temporary download file"))
             }
         }
 
@@ -2233,7 +2718,7 @@ class AccountWebActivity : AppCompatActivity() {
                         activeBlobSessions.remove(token)
                         runCatching { active.stream.close() }
                         active.tempFile.delete()
-                        onDownloadFailed(active.generation, "文件超过 256MB 大小限制")
+                        onDownloadFailed(active.generation, AccountSessionLanguage.text("文件超过 256MB 大小限制", "File exceeds 256MB limit"))
                         return
                     }
                     active.stream.write(bytes)
@@ -2241,20 +2726,30 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             } catch (t: Throwable) {
                 abortBlobSession(token)
-                onDownloadFailed(session.generation, t.message ?: "写入下载分片失败")
+                onDownloadFailed(session.generation, t.message ?: AccountSessionLanguage.text("写入下载分片失败", "Failed to write download chunk"))
             }
         }
 
         @JavascriptInterface
         fun finishBlobDownload(token: String, closeHiddenPopup: Boolean) {
-            val session = synchronized(blobLock) { activeBlobSessions.remove(token) } ?: return
+            val session = synchronized(blobLock) { activeBlobSessions.remove(token) }
+            if (closeHiddenPopup) {
+                uiHandler.post {
+                    if ((session == null || session.generation == activeSessionGeneration.get()) &&
+                        popupOverlayRoot.visibility != View.VISIBLE
+                    ) {
+                        destroyPopupWebView()
+                    }
+                }
+            }
+            if (session == null) return
             runCatching {
                 session.stream.flush()
                 session.stream.close()
             }
             if (closeHiddenPopup) {
                 uiHandler.post {
-                    if (popupOverlayRoot.visibility != View.VISIBLE) {
+                    if (session.generation == activeSessionGeneration.get() && popupOverlayRoot.visibility != View.VISIBLE) {
                         destroyPopupWebView()
                     }
                 }
@@ -2271,13 +2766,13 @@ class AccountWebActivity : AppCompatActivity() {
             downloadExecutor.execute {
                 try {
                     val saved = FileInputStream(session.tempFile).use { input ->
-                        saveStreamToPublicDownloads(finalName, finalMime) { out ->
+                        AndroidDownloads.save(applicationContext, finalName, finalMime) { out ->
                             copyStreamWithCheck(input, out, session.generation)
                         }
                     }
                     onDownloadCompleted(session.generation, saved)
                 } catch (t: Throwable) {
-                    onDownloadFailed(session.generation, t.message ?: "导出文件失败")
+                    onDownloadFailed(session.generation, t.message ?: AccountSessionLanguage.text("导出文件失败", "Failed to export file"))
                 } finally {
                     session.tempFile.delete()
                 }
@@ -2291,13 +2786,13 @@ class AccountWebActivity : AppCompatActivity() {
             }
             if (closeHiddenPopup) {
                 uiHandler.post {
-                    if (popupOverlayRoot.visibility != View.VISIBLE) {
+                    if ((gen == null || gen == activeSessionGeneration.get()) && popupOverlayRoot.visibility != View.VISIBLE) {
                         destroyPopupWebView()
                     }
                 }
             }
             if (gen != null) {
-                onDownloadFailed(gen, reason.ifBlank { "下载失败" })
+                onDownloadFailed(gen, reason.ifBlank { AccountSessionLanguage.text("下载失败", "Download failed") })
             }
         }
     }
@@ -2324,7 +2819,7 @@ class AccountWebActivity : AppCompatActivity() {
         val buf = ByteArray(16 * 1024)
         while (true) {
             if (Thread.currentThread().isInterrupted || sessionGen != activeSessionGeneration.get()) {
-                throw InterruptedException("会话已切换")
+                throw InterruptedException(AccountSessionLanguage.text("会话已切换", "Session switched"))
             }
             val n = input.read(buf)
             if (n <= 0) break
@@ -2333,115 +2828,19 @@ class AccountWebActivity : AppCompatActivity() {
         output.flush()
     }
 
-    private fun saveStreamToPublicDownloads(
-        filename: String,
-        mimeType: String,
-        writer: (OutputStream) -> Unit,
-    ): SavedDownloadResult {
-        val ctx = applicationContext
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = ctx.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("无法创建系统下载目录文件")
-            try {
-                resolver.openOutputStream(itemUri, "w")?.use { out ->
-                    writer(out)
-                } ?: throw IllegalStateException("无法写入系统下载文件")
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                runCatching { resolver.update(itemUri, doneValues, null, null) }
-                val actualName = runCatching {
-                    resolver.query(itemUri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { cursor ->
-                            if (cursor.moveToFirst()) cursor.getString(0) else null
-                        }
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: filename
-                return SavedDownloadResult(
-                    filename = actualName,
-                    mimeType = mimeType,
-                    openUri = itemUri,
-                    publicDownloads = true,
-                    fallbackDir = null,
-                )
-            } catch (t: Throwable) {
-                runCatching { resolver.delete(itemUri, null, null) }
-                throw t
-            }
-        }
-
-        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val tryPublic = runCatching {
-            if (!publicDir.exists()) publicDir.mkdirs()
-            val outFile = createUniqueFile(publicDir, filename)
-            try {
-                FileOutputStream(outFile).use { out -> writer(out) }
-            } catch (t: Throwable) {
-                outFile.delete()
-                throw t
-            }
-            MediaScannerConnection.scanFile(ctx, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
-            val uri = runCatching {
-                FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
-            }.getOrNull()
-            SavedDownloadResult(
-                filename = outFile.name,
-                mimeType = mimeType,
-                openUri = uri,
-                publicDownloads = true,
-                fallbackDir = publicDir,
-            )
-        }.getOrNull()
-        if (tryPublic != null) return tryPublic
-
-        val fallbackDir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-            ?: File(ctx.filesDir, "Download")
-        if (!fallbackDir.exists()) fallbackDir.mkdirs()
-        val fallbackFile = createUniqueFile(fallbackDir, filename)
-        try {
-            FileOutputStream(fallbackFile).use { out -> writer(out) }
-        } catch (t: Throwable) {
-            fallbackFile.delete()
-            throw t
-        }
-        return SavedDownloadResult(
-            filename = fallbackFile.name,
-            mimeType = mimeType,
-            openUri = null,
-            publicDownloads = false,
-            fallbackDir = fallbackDir,
-        )
-    }
-
-    private fun createUniqueFile(dir: File, filename: String): File {
-        var candidate = File(dir, filename)
-        if (!candidate.exists()) return candidate
-        val dot = filename.lastIndexOf('.')
-        val stem = if (dot > 0) filename.substring(0, dot) else filename
-        val ext = if (dot > 0) filename.substring(dot) else ""
-        var counter = 1
-        while (candidate.exists() && counter < 1000) {
-            candidate = File(dir, "$stem ($counter)$ext")
-            counter += 1
-        }
-        return candidate
-    }
-
-    private fun onDownloadCompleted(sessionGen: Long, saved: SavedDownloadResult) {
+    private fun onDownloadCompleted(sessionGen: Long, saved: AndroidDownloads.Saved) {
         uiHandler.post {
             if (isFinishing || isDestroyed || sessionGen != activeSessionGeneration.get()) return@post
             lastDownloadedUri = saved.openUri
             lastDownloadedMime = saved.mimeType
-            lastDownloadedFallbackDir = saved.fallbackDir
-            val prefix = if (saved.publicDownloads) "已保存到「下载」" else "已保存（应用下载目录）"
+            lastDownloadedFallbackDir = saved.directory
+            val prefix = if (saved.publicDownloads) {
+                AccountSessionLanguage.text("已保存到「下载」：", "Saved to Downloads: ")
+            } else {
+                AccountSessionLanguage.text("已保存（应用下载目录）：", "Saved to app downloads: ")
+            }
             showDownloadStatus(
-                text = "$prefix：${saved.filename}",
+                text = "$prefix${saved.filename}",
                 canOpen = saved.openUri != null,
                 showDir = saved.publicDownloads,
                 isError = false,
@@ -2455,7 +2854,7 @@ class AccountWebActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed || sessionGen != activeSessionGeneration.get()) return@post
             lastDownloadedUri = null
             showDownloadStatus(
-                text = "下载失败：$reason",
+                text = AccountSessionLanguage.text("下载失败：$reason", "Download failed: $reason"),
                 canOpen = false,
                 showDir = false,
                 isError = true,
@@ -2511,7 +2910,10 @@ class AccountWebActivity : AppCompatActivity() {
             }
             if (runCatching { startActivity(generic) }.isFailure) {
                 showDownloadStatus(
-                    text = "暂无可直接打开此格式的应用，请点「下载目录」查看",
+                    text = AccountSessionLanguage.text(
+                        "暂无可直接打开此格式的应用，请点「下载目录」查看",
+                        "No app can open this file type. Find it in Downloads.",
+                    ),
                     canOpen = false,
                     showDir = true,
                     isError = false,
@@ -2537,9 +2939,10 @@ class AccountWebActivity : AppCompatActivity() {
             startActivity(docIntent)
         }.isSuccess
         if (!openedDoc) {
-            val hint = lastDownloadedFallbackDir?.absolutePath ?: "系统「文件管理 -> 下载」"
+            val hint = lastDownloadedFallbackDir?.absolutePath
+                ?: AccountSessionLanguage.text("系统「文件管理 -> 下载」", "Files → Downloads")
             showDownloadStatus(
-                text = "请前往 $hint 查看已下载文件",
+                text = AccountSessionLanguage.text("请前往 $hint 查看已下载文件", "Find downloaded files in $hint"),
                 canOpen = lastDownloadedUri != null,
                 showDir = false,
                 isError = false,

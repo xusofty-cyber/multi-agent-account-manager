@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-cue-screen-live"
+description = "Enables the stop_cue_screen_live command without any pre-configured scope."
+commands.allow = ["stop_cue_screen_live"]
+
+[[permission]]
+identifier = "deny-stop-cue-screen-live"
+description = "Denies the stop_cue_screen_live command without any pre-configured scope."
+commands.deny = ["stop_cue_screen_live"]

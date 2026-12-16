@@ -20,6 +20,158 @@ struct MobileAccountSessionSpec {
   let isColdStart: Bool
 }
 
+final class LegacyCookieVault {
+  static let shared = LegacyCookieVault()
+
+  private struct StoredCookie: Codable {
+    let name: String
+    let value: String
+    let domain: String
+    let path: String
+    let secure: Bool
+    let httpOnly: Bool
+    let sameSite: String?
+    let expiresAt: Double?
+  }
+
+  private let lock = NSLock()
+  private let baseDir: URL
+
+  private init() {
+    let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? FileManager.default.temporaryDirectory
+    baseDir = appSupport.appendingPathComponent("maam_ios16_profiles", isDirectory: true)
+    try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+  }
+
+  private func fileUrl(for uuid: String) -> URL {
+    let clean = uuid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return baseDir.appendingPathComponent("\(clean).json")
+  }
+
+  func listProfileUuids() -> [String] {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entries = try? FileManager.default.contentsOfDirectory(
+      at: baseDir,
+      includingPropertiesForKeys: nil,
+      options: [.skipsHiddenFiles]
+    ) else {
+      return []
+    }
+    return entries.compactMap { url -> String? in
+      guard url.pathExtension.lowercased() == "json" else { return nil }
+      let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+      return UUID(uuidString: stem) != nil ? stem : nil
+    }
+  }
+
+  func hasProfile(uuid: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return FileManager.default.fileExists(atPath: fileUrl(for: uuid).path)
+  }
+
+  func loadCookies(uuid: String) -> [HTTPCookie] {
+    lock.lock()
+    defer { lock.unlock() }
+    return loadCookiesLocked(uuid: uuid)
+  }
+
+  private func loadCookiesLocked(uuid: String) -> [HTTPCookie] {
+    guard let data = try? Data(contentsOf: fileUrl(for: uuid)),
+          let items = try? JSONDecoder().decode([StoredCookie].self, from: data) else {
+      return []
+    }
+    let now = Date().timeIntervalSince1970
+    var result: [HTTPCookie] = []
+    for item in items {
+      if let exp = item.expiresAt, exp <= now {
+        continue
+      }
+      var props: [HTTPCookiePropertyKey: Any] = [
+        .name: item.name,
+        .value: item.value,
+        .domain: item.domain,
+        .path: item.path.isEmpty ? "/" : item.path,
+      ]
+      if let exp = item.expiresAt {
+        props[.expires] = Date(timeIntervalSince1970: exp)
+      }
+      if item.secure {
+        props[.secure] = "TRUE"
+      }
+      if item.httpOnly {
+        props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+      }
+      if let ss = item.sameSite?.lowercased() {
+        if ss == "lax" || ss == "strict" || ss == "none" {
+          props[.sameSitePolicy] = HTTPCookieStringPolicy(rawValue: ss)
+        }
+      }
+      if let cookie = HTTPCookie(properties: props) {
+        result.append(cookie)
+      }
+    }
+    return result
+  }
+
+  func saveCookies(uuid: String, cookies: [HTTPCookie]) {
+    lock.lock()
+    defer { lock.unlock() }
+    try? saveCookiesLocked(uuid: uuid, cookies: cookies)
+  }
+
+  private func saveCookiesLocked(uuid: String, cookies: [HTTPCookie]) throws {
+    let now = Date().timeIntervalSince1970
+    let items: [StoredCookie] = cookies.compactMap { cookie in
+      if let exp = cookie.expiresDate, exp.timeIntervalSince1970 <= now {
+        return nil
+      }
+      var sameSite: String? = nil
+      if let ss = cookie.sameSitePolicy?.rawValue.lowercased(), ss == "lax" || ss == "strict" || ss == "none" {
+        sameSite = ss
+      }
+      return StoredCookie(
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain.lowercased(),
+        path: cookie.path.isEmpty ? "/" : cookie.path,
+        secure: cookie.isSecure,
+        httpOnly: cookie.isHTTPOnly,
+        sameSite: sameSite,
+        expiresAt: cookie.expiresDate?.timeIntervalSince1970
+      )
+    }
+    try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+    let data = try JSONEncoder().encode(items)
+    try data.write(to: fileUrl(for: uuid), options: .atomic)
+  }
+
+  func mergeAndSaveCookies(uuid: String, incoming: [HTTPCookie], replaceConflicts: [(String, String, String)]) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    var merged = loadCookiesLocked(uuid: uuid).filter { old in
+      let oldName = old.name
+      let oldDom = old.domain.lowercased()
+      if replaceConflicts.contains(where: { $0.0 == oldName && $0.1 == oldDom && $0.2 == old.path }) {
+        return false
+      }
+      return !incoming.contains(where: {
+        $0.name == oldName && $0.domain.lowercased() == oldDom && $0.path == old.path
+      })
+    }
+    merged.append(contentsOf: incoming)
+    try saveCookiesLocked(uuid: uuid, cookies: merged)
+  }
+
+  func deleteProfile(uuid: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    try? FileManager.default.removeItem(at: fileUrl(for: uuid))
+  }
+}
+
 final class AccountSessionCoordinator {
   static let shared = AccountSessionCoordinator()
 
@@ -77,6 +229,14 @@ final class AccountSessionCoordinator {
     return activeSpec?.uuid.lowercased() == uuid.lowercased()
   }
 
+  func activeWebViewIfMatching(uuid: String) -> WKWebView? {
+    lock.lock()
+    let matched = activeSpec?.uuid.lowercased() == uuid.lowercased()
+    let vc = matched ? controllerRef : nil
+    lock.unlock()
+    return vc?.currentMainWebView
+  }
+
   func markCommittedAndReveal(_ switchSeq: UInt64, title: String) {
     lock.lock()
     let cur = activeSpec
@@ -118,6 +278,24 @@ final class AccountSessionCoordinator {
   func isGoogleOAuthHost(_ url: URL?) -> Bool {
     guard let host = url?.host?.lowercased() else { return false }
     return host == "accounts.google.com" || host.hasSuffix(".accounts.google.com")
+  }
+
+  func isGoogleAuthSupportHost(_ url: URL?) -> Bool {
+    guard let host = url?.host?.lowercased() else { return false }
+    let hosts = [
+      "accounts.google.com",
+      "accounts.youtube.com",
+      "myaccount.google.com",
+      "consent.google.com",
+      "oauth2.googleapis.com",
+      "gds.google.com",
+      "apis.google.com",
+      "ssl.gstatic.com",
+      "www.gstatic.com",
+    ]
+    return hosts.contains { target in
+      host == target || host.hasSuffix(".\(target)")
+    }
   }
 
   private func sendEvent(switchSeq: UInt64, viewInstanceId: UInt64, _ payload: JsonObject) {
@@ -186,13 +364,17 @@ final class AccountSessionCoordinator {
     ])
   }
 
-  func emitExternalAuthUnavailable(spec: MobileAccountSessionSpec, reason: String) {
-    sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, [
+  func emitExternalAuthUnavailable(spec: MobileAccountSessionSpec, reason: String, url: String? = nil) {
+    var payload: JsonObject = [
       "kind": "externalAuthUnavailable",
       "switchSeq": spec.switchSeq,
       "viewInstanceId": spec.viewInstanceId,
       "reason": reason,
-    ])
+    ]
+    if let url = url, !url.isEmpty {
+      payload["url"] = url
+    }
+    sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, payload)
   }
 
   func emitActivityClosed(spec: MobileAccountSessionSpec) {
@@ -234,6 +416,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
   private var mainWebView: WKWebView?
   private var popupWebView: WKWebView?
+  private var popupCommitted = false
+  private var pendingDismiss = false
+  private var activeDownloads: [ObjectIdentifier: (download: AnyObject, file: URL?)] = [:]
+
+  var currentMainWebView: WKWebView? { mainWebView }
 
   private static let safariUserAgent =
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
@@ -254,9 +441,42 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     bindSessionSpec(currentSpec)
   }
 
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    if pendingDismiss {
+      pendingDismiss = false
+      if presentingViewController != nil {
+        dismiss(animated: true)
+      }
+    }
+  }
+
   deinit {
     probeTimer?.invalidate()
+    cancelAllDownloads()
     AccountSessionCoordinator.shared.detachController(self)
+  }
+
+  private func dismissSafely() {
+    if isBeingPresented || presentingViewController == nil {
+      pendingDismiss = true
+    } else {
+      dismiss(animated: true)
+    }
+  }
+
+  private func cancelAllDownloads() {
+    let entries = activeDownloads.values
+    activeDownloads.removeAll()
+    for entry in entries {
+      if #available(iOS 14.5, *), let wk = entry.download as? WKDownload {
+        wk.delegate = nil
+        wk.cancel(nil)
+      }
+      if let file = entry.file {
+        try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+      }
+    }
   }
 
   private func setupUI() {
@@ -271,7 +491,6 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     separator.translatesAutoresizingMaskIntoConstraints = false
     headerView.addSubview(separator)
 
-    backButton.setTitle("← 返回", for: .normal)
     backButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
     backButton.addTarget(self, action: #selector(handleBackTapped), for: .touchUpInside)
     backButton.translatesAutoresizingMaskIntoConstraints = false
@@ -288,7 +507,6 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     spinner.translatesAutoresizingMaskIntoConstraints = false
     headerView.addSubview(spinner)
 
-    reloadButton.setTitle("刷新", for: .normal)
     reloadButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
     reloadButton.addTarget(self, action: #selector(handleReloadTapped), for: .touchUpInside)
     reloadButton.translatesAutoresizingMaskIntoConstraints = false
@@ -312,7 +530,6 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     popupDomainLabel.translatesAutoresizingMaskIntoConstraints = false
     popupHeader.addSubview(popupDomainLabel)
 
-    popupCloseButton.setTitle("关闭弹窗", for: .normal)
     popupCloseButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
     popupCloseButton.addTarget(self, action: #selector(handleClosePopupTapped), for: .touchUpInside)
     popupCloseButton.translatesAutoresizingMaskIntoConstraints = false
@@ -376,39 +593,74 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   func bindSessionSpec(_ spec: MobileAccountSessionSpec) {
+    if mainWebView != nil {
+      persistLegacyCookiesIfNeeded()
+    }
     currentSpec = spec
     committedSent = false
     consecutiveLoggedOutCount = 0
     capturedTypedIdentity = ""
     staleResetDone = false
     hasConfirmedAuth = false
-    titleLabel.text = "\(spec.providerName) · \(spec.alias)"
+    backButton.setTitle(AccountSessionLanguage.text("← 返回", "← Back"), for: .normal)
+    reloadButton.setTitle(AccountSessionLanguage.text("刷新", "Refresh"), for: .normal)
+    popupCloseButton.setTitle(AccountSessionLanguage.text("关闭弹窗", "Close"), for: .normal)
+    titleLabel.text = AccountSessionLanguage.localizeTitle("\(spec.providerName) · \(spec.alias)")
 
     closePopupWebView()
+    cancelAllDownloads()
+    pendingDismiss = false
     probeTimer?.invalidate()
     mainWebView?.removeFromSuperview()
     mainWebView = nil
 
-    guard #available(iOS 17.0, *), let uuid = UUID(uuidString: spec.uuid) else {
-      AccountSessionCoordinator.shared.emitSessionFailed(spec: spec, reason: "iOS 多资料隔离初始化失败")
-      dismiss(animated: true)
+    guard let uuid = UUID(uuidString: spec.uuid) else {
+      AccountSessionCoordinator.shared.emitSessionFailed(
+        spec: spec,
+        reason: AccountSessionLanguage.text("iOS 多资料隔离初始化失败", "Failed to initialize iOS isolated profile")
+      )
+      dismissSafely()
       return
     }
 
-    let dataStore = WKWebsiteDataStore(forIdentifier: uuid)
-    if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      if let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) {
-        dataStore.proxyConfigurations = [proxyCfg]
+    let dataStore: WKWebsiteDataStore
+    if #available(iOS 17.0, *) {
+      let persistentStore = WKWebsiteDataStore(forIdentifier: uuid)
+      if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        guard let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) else {
+          AccountSessionCoordinator.shared.emitSessionFailed(
+            spec: spec,
+            reason: AccountSessionLanguage.text("iOS WebView 无法应用账号代理", "iOS WebView could not apply the account proxy")
+          )
+          dismissSafely()
+          return
+        }
+        persistentStore.proxyConfigurations = [proxyCfg]
+      } else {
+        persistentStore.proxyConfigurations = []
       }
+      dataStore = persistentStore
     } else {
-      dataStore.proxyConfigurations = []
+      if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        AccountSessionCoordinator.shared.emitSessionFailed(
+          spec: spec,
+          reason: AccountSessionLanguage.text("网页账号代理需要 iOS 17 或更新版本", "Web account proxies require iOS 17 or later")
+        )
+        dismissSafely()
+        return
+      }
+      dataStore = WKWebsiteDataStore.nonPersistent()
     }
 
     let config = WKWebViewConfiguration()
     config.websiteDataStore = dataStore
     config.allowsInlineMediaPlayback = true
     config.preferences.javaScriptCanOpenWindowsAutomatically = true
-    config.defaultWebpagePreferences.allowsContentJavaScript = true
+    if #available(iOS 14.0, *) {
+      config.defaultWebpagePreferences.allowsContentJavaScript = true
+    } else {
+      config.preferences.javaScriptEnabled = true
+    }
     config.userContentController.addUserScript(
       WKUserScript(source: Self.hookInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
     )
@@ -435,7 +687,27 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
     if let entryUrl = URL(string: spec.entryUrl) {
       spinner.startAnimating()
-      wv.load(URLRequest(url: entryUrl))
+      if #available(iOS 17.0, *) {
+        wv.load(URLRequest(url: entryUrl))
+      } else {
+        let savedCookies = LegacyCookieVault.shared.loadCookies(uuid: spec.uuid)
+        if savedCookies.isEmpty {
+          wv.load(URLRequest(url: entryUrl))
+        } else {
+          let group = DispatchGroup()
+          for cookie in savedCookies {
+            group.enter()
+            dataStore.httpCookieStore.setCookie(cookie) {
+              group.leave()
+            }
+          }
+          group.notify(queue: .main) { [weak self, weak wv] in
+            guard let self = self, let wv = wv, self.mainWebView === wv else { return }
+            guard AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId) else { return }
+            wv.load(URLRequest(url: entryUrl))
+          }
+        }
+      }
     }
 
     probeTimer = Timer.scheduledTimer(withTimeInterval: 1.1, repeats: true) { [weak self] _ in
@@ -443,17 +715,32 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
   }
 
+  private func persistLegacyCookiesIfNeeded() {
+    if #available(iOS 17.0, *) {
+      return
+    }
+    guard let cookieStore = mainWebView?.configuration.websiteDataStore.httpCookieStore else {
+      return
+    }
+    let uuid = currentSpec.uuid
+    cookieStore.getAllCookies { cookies in
+      LegacyCookieVault.shared.saveCookies(uuid: uuid, cookies: cookies)
+    }
+  }
+
   func revealCommittedSession(switchSeq: UInt64, viewInstanceId: UInt64, title: String) {
     guard currentSpec.switchSeq == switchSeq, currentSpec.viewInstanceId == viewInstanceId else {
       return
     }
-    titleLabel.text = title
+    titleLabel.text = AccountSessionLanguage.localizeTitle(title)
   }
 
   func closeFromManager() {
+    persistLegacyCookiesIfNeeded()
     probeTimer?.invalidate()
     probeTimer = nil
     closePopupWebView()
+    cancelAllDownloads()
     mainWebView?.stopLoading()
     if presentingViewController != nil {
       dismiss(animated: true)
@@ -465,8 +752,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       closePopupWebView()
       return
     }
+    persistLegacyCookiesIfNeeded()
     probeTimer?.invalidate()
     probeTimer = nil
+    cancelAllDownloads()
     let spec = currentSpec
     AccountSessionCoordinator.shared.emitActivityClosed(spec: spec)
     dismiss(animated: true)
@@ -488,7 +777,20 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     popupWebView?.stopLoading()
     popupWebView?.removeFromSuperview()
     popupWebView = nil
+    popupCommitted = false
     popupContainer.isHidden = true
+  }
+
+  private func safeFrameRequestUrl(_ frame: WKFrameInfo?) -> URL? {
+    guard let frameObj = frame as NSObject? else { return nil }
+    guard let rawReq = frameObj.value(forKey: "request") else { return nil }
+    if let urlReq = rawReq as? URLRequest {
+      return urlReq.url
+    }
+    if let nsReq = rawReq as? NSURLRequest {
+      return nsReq.url
+    }
+    return nil
   }
 
   func webView(
@@ -500,6 +802,26 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       decisionHandler(.allow)
       return
     }
+    let scheme = url.scheme?.lowercased() ?? ""
+    let targetIsAllowed = AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts)
+    let resolveSourceIsAllowed: () -> Bool = { [weak self, weak webView] in
+      guard let self else { return false }
+      let sourceFrame = (navigationAction as NSObject).value(forKey: "sourceFrame") as? WKFrameInfo
+      let sourceUrl = self.safeFrameRequestUrl(sourceFrame)
+      let isPopupInitialFromAllowed = webView === self.popupWebView
+        && !self.popupCommitted
+        && (sourceUrl == nil || sourceUrl?.absoluteString == "about:blank")
+        && AccountSessionCoordinator.shared.hostMatchesAllowed(self.mainWebView?.url, allowedHosts: self.currentSpec.allowedHosts)
+      return isPopupInitialFromAllowed || AccountSessionCoordinator.shared.hostMatchesAllowed(
+        sourceUrl, allowedHosts: self.currentSpec.allowedHosts
+      )
+    }
+    if #available(iOS 14.5, *), navigationAction.shouldPerformDownload,
+       (scheme == "https" || scheme == "blob" || scheme == "data"),
+       targetIsAllowed || resolveSourceIsAllowed() {
+      decisionHandler(.download)
+      return
+    }
     let abs = url.absoluteString
     if abs == "about:blank" || abs.hasPrefix("about:srcdoc") || abs.hasPrefix("blob:null/") || abs.hasPrefix("blob:https://") {
       decisionHandler(.allow)
@@ -507,34 +829,101 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
     if !isMainFrame {
-      let scheme = url.scheme?.lowercased() ?? ""
-      decisionHandler((scheme == "https" || scheme == "http" || scheme == "about" || scheme == "blob" || scheme == "data") ? .allow : .cancel)
+      let policy: WKNavigationActionPolicy =
+        (scheme == "https" || scheme == "http" || scheme == "about" || scheme == "blob" || scheme == "data") ? .allow : .cancel
+      decisionHandler(policy)
       return
     }
-    let scheme = url.scheme?.lowercased() ?? ""
     if scheme != "https" {
+      if webView === popupWebView && !popupCommitted {
+        closePopupWebView()
+      }
       decisionHandler(.cancel)
       return
     }
-    if AccountSessionCoordinator.shared.isGoogleOAuthHost(url) {
-      AccountSessionCoordinator.shared.emitExternalAuthUnavailable(
-        spec: currentSpec,
-        reason: "iOS 内置窗口暂不支持 Google OAuth，请使用 Chrome 登录后导入 Cookie"
-      )
-      decisionHandler(.cancel)
-      return
+    if AccountSessionCoordinator.shared.isGoogleOAuthHost(url) && !currentSpec.allowedHosts.contains("*") {
+      if currentSpec.providerId != "muse" {
+        if webView === popupWebView {
+          closePopupWebView()
+        }
+        AccountSessionCoordinator.shared.emitExternalAuthUnavailable(
+          spec: currentSpec,
+          reason: AccountSessionLanguage.text(
+            "iOS 内置窗口暂不支持 Google OAuth，请使用 Chrome 登录后导入 Cookie",
+            "Google OAuth is unavailable in embedded iOS WebView. Sign in via Chrome and import cookies."
+          ),
+          url: url.absoluteString
+        )
+        decisionHandler(.cancel)
+        return
+      }
     }
-    if AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts) {
+    if targetIsAllowed
+      || (currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url)) {
       if webView === popupWebView, let host = url.host {
         popupDomainLabel.text = "🔒 \(host)"
       }
       decisionHandler(.allow)
       return
     }
+    if navigationAction.request.httpMethod == "GET",
+       (navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other),
+       resolveSourceIsAllowed() {
+      decisionHandler(.allow)
+      return
+    }
+    if webView === popupWebView && !popupCommitted {
+      closePopupWebView()
+    }
     decisionHandler(.cancel)
   }
 
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationResponse: WKNavigationResponse,
+    decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+  ) {
+    let response = navigationResponse.response
+    let http = response as? HTTPURLResponse
+    let disposition = http?.value(forHTTPHeaderField: "Content-Disposition")?
+      .split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isAttachment = disposition?.caseInsensitiveCompare("attachment") == .orderedSame
+    let targetIsAllowed = AccountSessionCoordinator.shared.hostMatchesAllowed(
+      response.url, allowedHosts: currentSpec.allowedHosts
+    )
+    let pageIsAllowed = AccountSessionCoordinator.shared.hostMatchesAllowed(
+      webView.url, allowedHosts: currentSpec.allowedHosts
+    )
+    let isGoogleAuthSupport =
+      currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(response.url)
+    let mime = response.mimeType?.lowercased() ?? ""
+    let isHtmlMime = mime == "text/html" || mime == "application/xhtml+xml"
+    let externalNonHtml = navigationResponse.isForMainFrame && !targetIsAllowed && !isGoogleAuthSupport && !mime.isEmpty && !isHtmlMime
+    let isDownload = navigationResponse.isForMainFrame
+      ? (isAttachment || !navigationResponse.canShowMIMEType || externalNonHtml)
+      : (isAttachment && (targetIsAllowed || pageIsAllowed))
+    let scheme = response.url?.scheme?.lowercased() ?? ""
+    if #available(iOS 14.5, *), isDownload, (200..<300).contains(http?.statusCode ?? 200),
+       (scheme == "https" || scheme == "blob" || scheme == "data") {
+      decisionHandler(.download)
+    } else if navigationResponse.isForMainFrame, scheme == "https",
+              !targetIsAllowed,
+              !isGoogleAuthSupport {
+      if webView === popupWebView && !popupCommitted {
+        closePopupWebView()
+      }
+      decisionHandler(.cancel)
+    } else {
+      decisionHandler(.allow)
+    }
+  }
+
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    if webView === popupWebView {
+      popupCommitted = true
+      popupContainer.isHidden = false
+      return
+    }
     guard webView === mainWebView else { return }
     guard let url = webView.url, url.absoluteString != "about:blank" else { return }
     if !committedSent && AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts) {
@@ -546,7 +935,27 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     if webView === mainWebView {
       spinner.stopAnimating()
+      persistLegacyCookiesIfNeeded()
       runProbeTick()
+    }
+    if currentSpec.providerId == "muse", AccountSessionCoordinator.shared.isGoogleOAuthHost(webView.url) {
+      let checkJs = "(() => { const t = (document.body?.innerText || '').toLowerCase(); return t.includes('disallowed_useragent') || t.includes('403. that’s an error') || t.includes(\"403. that's an error\"); })()"
+      webView.evaluateJavaScript(checkJs) { [weak self] result, _ in
+        guard let self = self, (result as? Bool) == true else { return }
+        DispatchQueue.main.async {
+          if webView === self.popupWebView {
+            self.closePopupWebView()
+          }
+          AccountSessionCoordinator.shared.emitExternalAuthUnavailable(
+            spec: self.currentSpec,
+            reason: AccountSessionLanguage.text(
+              "Google 安全策略禁止内置页授权，请改用邮箱/验证码登录，或在电脑端登录后同步登录态",
+              "Google blocks embedded WebView sign-in. Use email/code login or sync your session from desktop."
+            ),
+            url: nil
+          )
+        }
+      }
     }
   }
 
@@ -559,9 +968,21 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   private func handleLoadError(_ webView: WKWebView, error: Error) {
+    let nsErr = error as NSError
+    if webView === popupWebView {
+      if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+        return
+      }
+      if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 {
+        return
+      }
+      if !popupCommitted {
+        closePopupWebView()
+      }
+      return
+    }
     guard webView === mainWebView else { return }
     spinner.stopAnimating()
-    let nsErr = error as NSError
     if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
       return
     }
@@ -571,9 +992,26 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if !committedSent {
       AccountSessionCoordinator.shared.emitSessionFailed(
         spec: currentSpec,
-        reason: "页面加载失败: \(nsErr.localizedDescription)"
+        reason: AccountSessionLanguage.text(
+          "页面加载失败: \(nsErr.localizedDescription)",
+          "Page load failed: \(nsErr.localizedDescription)"
+        )
       )
     }
+  }
+
+  private func showDownloadMessage(title: String, message: String) {
+    guard viewIfLoaded?.window != nil, !isBeingDismissed, presentedViewController == nil else { return }
+    let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: AccountSessionLanguage.text("确定", "OK"), style: .default))
+    present(alert, animated: true)
+  }
+
+  private func showDownloadFailure(_ error: Error) {
+    showDownloadMessage(
+      title: AccountSessionLanguage.text("下载失败", "Download failed"),
+      message: error.localizedDescription
+    )
   }
 
   func webView(
@@ -583,10 +1021,16 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
     if let target = navigationAction.request.url,
-       AccountSessionCoordinator.shared.isGoogleOAuthHost(target) {
+       AccountSessionCoordinator.shared.isGoogleOAuthHost(target),
+       !currentSpec.allowedHosts.contains("*"),
+       currentSpec.providerId != "muse" {
       AccountSessionCoordinator.shared.emitExternalAuthUnavailable(
         spec: currentSpec,
-        reason: "iOS 内置窗口暂不支持 Google OAuth，请使用 Chrome 登录后导入 Cookie"
+        reason: AccountSessionLanguage.text(
+          "iOS 内置窗口暂不支持 Google OAuth，请使用 Chrome 登录后导入 Cookie",
+          "Google OAuth is unavailable in embedded iOS WebView. Sign in via Chrome and import cookies."
+        ),
+        url: target.absoluteString
       )
       return nil
     }
@@ -612,14 +1056,31 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       popup.bottomAnchor.constraint(equalTo: popupWebSlot.bottomAnchor),
     ])
     popupWebView = popup
-    popupDomainLabel.text = navigationAction.request.url?.host.map { "🔒 \($0)" } ?? "登录窗口"
-    popupContainer.isHidden = false
+    popupCommitted = false
+    popupDomainLabel.text = navigationAction.request.url?.host.map { "🔒 \($0)" }
+      ?? AccountSessionLanguage.text("登录窗口", "Sign-in window")
     return popup
   }
 
   func webViewDidClose(_ webView: WKWebView) {
     if webView === popupWebView {
       closePopupWebView()
+    }
+  }
+
+  @available(iOS 15.0, *)
+  func webView(
+    _ webView: WKWebView,
+    requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+    initiatedByFrame frame: WKFrameInfo,
+    type: WKMediaCaptureType,
+    decisionHandler: @escaping (WKPermissionDecision) -> Void
+  ) {
+    let url = URL(string: "https://\(origin.host)")
+    if AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts) {
+      decisionHandler(.prompt)
+    } else {
+      decisionHandler(.deny)
     }
   }
 
@@ -666,6 +1127,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         self.hasConfirmedAuth = true
         self.consecutiveLoggedOutCount = 0
         self.staleResetDone = false
+        self.persistLegacyCookiesIfNeeded()
         let email = (dict["email"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedId = !email.isEmpty ? email : self.capturedTypedIdentity
         let avatar = dict["avatar"] as? String
@@ -695,6 +1157,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
               self.mainWebView?.load(URLRequest(url: logoutUrl))
             } else if spec.providerId == "hark", let loginUrl = URL(string: "https://app.hark.com/login") {
               self.mainWebView?.load(URLRequest(url: loginUrl))
+            } else if spec.providerId == "cue", let loginUrl = URL(string: "https://cue.im/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=https%3A%2F%2Fcue.im%2Flogin-success%3FdesktopAgents%3D1%26agentsScheme%3Dcue") {
+              self.mainWebView?.load(URLRequest(url: loginUrl))
             }
           }
           self.hasConfirmedAuth = false
@@ -712,8 +1176,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           !host.isEmpty else {
       return nil
     }
-    let portVal = UInt16(url.port ?? 80)
-    guard let nwPort = NWEndpoint.Port(rawValue: portVal) else {
+    guard let portVal = UInt16(exactly: url.port ?? 80), portVal > 0,
+          let nwPort = NWEndpoint.Port(rawValue: portVal) else {
       return nil
     }
     let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
@@ -728,7 +1192,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if (window.__maamNetHooked) return;
     window.__maamNetHooked = true;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com');
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com');
     const authCheck = window.__maamAuthCheck || { status: 'unknown', checkedAt: 0, inflight: false };
     window.__maamAuthCheck = authCheck;
     const markAuthInvalid = () => {
@@ -769,6 +1233,24 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       const diffDays = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() - new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()) / 86400000);
       if (diffDays === 0) return '今天 ' + hhmm + ' 重置';
       if (diffDays === 1) return '明天 ' + hhmm + ' 重置';
+      return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
+    };
+    const formatResetAt = (value) => {
+      if (value === null || value === undefined || value === '') return null;
+      let ms = null;
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        ms = value > 100000000000 ? value : value * 1000;
+      } else if (typeof value === 'string') {
+        const numeric = Number(value);
+        ms = Number.isFinite(numeric) && numeric > 1000000000
+          ? (numeric > 100000000000 ? numeric : numeric * 1000)
+          : Date.parse(value);
+      }
+      if (!Number.isFinite(ms)) return null;
+      const d = new Date(ms);
+      if (Number.isNaN(d.getTime())) return null;
+      const pad = (n) => String(n).padStart(2, '0');
+      const hhmm = pad(d.getHours()) + ':' + pad(d.getMinutes());
       return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
     };
     const mapHarkSub = (node) => {
@@ -829,7 +1311,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       }
       const rawVal = (typeof s.usageRowValueLabel === 'string' && s.usageRowValueLabel.trim()) || (typeof s.usage_row_value_label === 'string' && s.usage_row_value_label.trim()) || '';
       const planValue = rawVal || (u.state === 'UNLIMITED' ? '无限额度' : planUsedPercent !== null ? ('已使用 ' + planUsedPercent + '%') : qStatus === 'DEPLETED' ? '已用尽' : '额度充足');
-      let planSubtext = (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim()) || (typeof s.status_subtitle === 'string' && s.status_subtitle.trim()) || null;
+      const rawResetAt = u.resetsAt ?? u.resets_at;
+      let planSubtext = formatResetAt(rawResetAt) || (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim()) || (typeof s.status_subtitle === 'string' && s.status_subtitle.trim()) || null;
       const topupVal = (typeof s.topupRowValueLabel === 'string' && s.topupRowValueLabel.trim()) || (typeof s.topup_row_value_label === 'string' && s.topup_row_value_label.trim()) || '';
       const topupBal = typeof s.topupBalance === 'number' ? s.topupBalance : s.topup_balance;
       const topupTot = typeof s.topupTotal === 'number' ? s.topupTotal : s.topup_total;
@@ -896,9 +1379,14 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         p.then((res) => {
           try {
             const parsedUrl = new URL(reqUrl || '', location.origin);
-            const path = parsedUrl.origin === location.origin ? parsedUrl.pathname : '';
-            if (res.status === 401 && path.startsWith('/api/')) markAuthInvalid();
-            else if (res.ok && (path === '/api/client-version' || path === '/api/auth/check' || path === '/api/profile' || path === '/api/billing/summary' || path.startsWith('/api/chat'))) markAuthOk();
+            const path = (parsedUrl.origin === location.origin || parsedUrl.hostname === 'api.manus.im') ? parsedUrl.pathname : '';
+            if (res.status === 401 && (path.startsWith('/api/') || parsedUrl.hostname === 'api.manus.im')) {
+              if (initHost.endsWith('muse.ai') && path !== '/api/auth/check' && path !== '/api/client-version') {
+                if (typeof window.__maamVerifySession === 'function') window.__maamVerifySession(true);
+              } else {
+                markAuthInvalid();
+              }
+            } else if (res.ok && (path === '/api/client-version' || path === '/api/auth/check' || path === '/api/profile' || path === '/api/billing/summary' || path === '/user.v1.UserService/UserInfo' || path.startsWith('/agents.v1.AgentsService/') || path.startsWith('/api/chat'))) markAuthOk();
             const ct = (res.headers && res.headers.get('content-type')) || '';
             if (!ct.includes('event-stream') && (ct.includes('json') || ct.includes('text'))) {
               res.clone().text().then(inspectText).catch(() => {});
@@ -908,10 +1396,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         return p;
       };
     }
-    window.__maamVerifySession = async () => {
+    window.__maamVerifySession = async (force) => {
       if (authCheck.inflight || typeof origFetch !== 'function') return;
       const now = Date.now();
-      if (authCheck.checkedAt && now - authCheck.checkedAt < 12000) return;
+      if (!force && authCheck.checkedAt && now - authCheck.checkedAt < 12000) return;
       authCheck.inflight = true;
       try {
         if (initHost.endsWith('muse.ai')) {
@@ -926,6 +1414,49 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           const r = await origFetch.call(window, '/api/profile', { credentials: 'include', cache: 'no-store' });
           if (r && r.status === 401) { markAuthInvalid(); return; }
           if (r && r.ok) { r.clone().text().then(inspectText).catch(() => {}); markAuthOk(); return; }
+        } else if (initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im')) {
+          const mTok = (document.cookie || '').match(/(?:^|;\s*)(?:cue_session_id|session_id)=([^;]+)/);
+          const tok = mTok ? decodeURIComponent(mTok[1]).trim() : '';
+          if (!tok) { markAuthInvalid(); return; }
+          const r = await origFetch.call(window, 'https://api.manus.im/user.v1.UserService/UserInfo', {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+            headers: {
+              'Content-Type': 'application/json',
+              'Connect-Protocol-Version': '1',
+              'x-product-name': 'manus-agents',
+              'x-client-type': 'web',
+              authorization: 'Bearer ' + tok
+            },
+            body: '{}'
+          });
+          if (r && (r.status === 401 || r.status === 403)) { markAuthInvalid(); return; }
+          if (r && r.ok) {
+            const j = await r.json().catch(() => null);
+            if (j && j.userId) {
+              if (typeof j.email === 'string' && j.email.includes('@')) window.__maamApiEmail = j.email.trim().toLowerCase();
+              markAuthOk();
+              return;
+            }
+            markAuthInvalid();
+            return;
+          }
+        } else if (initHost === 'doubao.com' || initHost.endsWith('.doubao.com')) {
+          const r = await origFetch.call(window, 'https://www.doubao.com/passport/account/info/v2/?aid=1068172', { credentials: 'include', cache: 'no-store' });
+          if (r && (r.status === 401 || r.status === 403)) { markAuthInvalid(); return; }
+          if (r && r.ok) {
+            const j = await r.json().catch(() => null);
+            const uid = j && j.data && j.data.user_id_str ? String(j.data.user_id_str).trim() : '';
+            if (j && j.message === 'success' && uid) {
+              const nm = String(j.data.screen_name || j.data.name || j.data.mobile || '').trim();
+              if (nm) window.__maamApiEmail = nm;
+              markAuthOk();
+              return;
+            }
+            markAuthInvalid();
+            return;
+          }
         }
         authCheck.checkedAt = Date.now();
       } catch (_) { authCheck.checkedAt = Date.now(); } finally { authCheck.inflight = false; }
@@ -959,7 +1490,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const host = (location.hostname || '').toLowerCase();
     const path = (location.pathname || '').toLowerCase();
     const isMetaCenter = host === 'accountscenter.meta.com';
-    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com');
+    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com');
     const isExtLogin = host === 'meta.com' || host.endsWith('.meta.com') || host === 'facebook.com' || host.endsWith('.facebook.com') || host === 'appleid.apple.com';
     const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[inputmode="numeric"], input[name*="email" i], input[name*="phone" i], input[name*="code" i], input[name*="otp" i], input[id*="email" i], input[id*="code" i], input[id*="otp" i], input[maxlength="1"], input[maxlength="6"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i], input[placeholder*="code" i], input[aria-label*="邮箱"], input[aria-label*="验证码"], input[aria-label*="email" i], input[aria-label*="code" i]');
     const hasLoginInput = Array.from(loginInputs).some((i) => !i.disabled && !i.readOnly && i.getBoundingClientRect().width > 20);
@@ -968,7 +1499,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const hasComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some((el) => !el.disabled && !el.readOnly && el.getBoundingClientRect().width > 100);
     const bodyText = (document.body && document.body.innerText) || '';
     const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin)@/i;
-    const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|meta\.com|facebook\.com)$/i;
+    const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
     const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
     if (isExtLogin) {
       if (isMetaCenter && document.readyState !== 'loading') {
@@ -981,8 +1512,43 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if (!isPrimary || document.readyState !== 'complete') {
       return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
     }
-    if (/^\/(login|signin|signup|auth)\b/.test(path) || (!hasComposer && (hasLoginInput || hasFocusedInput)) || (!hasComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过\s*Google\s*继续|Continue with Google|通过\s*Apple\s*继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|Enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText))) {
+    if (host === 'doubao.com' || host.endsWith('.doubao.com')) {
+      if (typeof window.__maamVerifySession === 'function') window.__maamVerifySession();
+      if (!window.__maamAuthCheck || window.__maamAuthCheck.status === 'unknown') {
+        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+      if (window.__maamAuthCheck.status === 'invalid') {
+        return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+    }
+    if (host === 'cue.im' || host.endsWith('.cue.im')) {
+      const hasCueTok = /(?:^|;\s*)(?:cue_session_id|session_id)=[^;]+/.test(document.cookie || '');
+      if (path === '/' || path === '') {
+        if (!hasCueTok) {
+          location.replace('/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=' + encodeURIComponent('https://cue.im/login-success?desktopAgents=1&agentsScheme=cue'));
+          return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+        }
+        location.replace('/login-success?desktopAgents=1&agentsScheme=cue');
+        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+    }
+    if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
       return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+    }
+    const isDomLoginSuspected = (!hasComposer && (hasLoginInput || hasFocusedInput)) || (!hasComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过\s*Google\s*继续|Continue with Google|通过\s*Apple\s*继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|Enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText));
+    if (isDomLoginSuspected) {
+      if (host.endsWith('muse.ai')) {
+        const acMuse = window.__maamAuthCheck;
+        if (acMuse && acMuse.status === 'ok') {
+        } else if (acMuse && acMuse.status === 'invalid') {
+          return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+        } else {
+          if (typeof window.__maamVerifySession === 'function') window.__maamVerifySession(true);
+          return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+        }
+      } else {
+        return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
     }
     if (!hasComposer && window.__maamAuthCheck && window.__maamAuthCheck.status === 'invalid') {
       const staleSession = !(hasLoginInput || hasFocusedInput || Boolean(typed));
@@ -1012,4 +1578,104 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 })();
 """#
+}
+
+@available(iOS 14.5, *)
+extension AccountWebViewController: WKDownloadDelegate {
+  func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+    download.delegate = self
+    activeDownloads[ObjectIdentifier(download)] = (download: download, file: nil)
+    if webView === popupWebView && !popupCommitted {
+      closePopupWebView()
+    }
+  }
+
+  func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+    download.delegate = self
+    activeDownloads[ObjectIdentifier(download)] = (download: download, file: nil)
+    if webView === popupWebView && !popupCommitted {
+      closePopupWebView()
+    }
+  }
+
+  func download(
+    _ download: WKDownload,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void
+  ) {
+    let scheme = request.url?.scheme?.lowercased() ?? ""
+    decisionHandler(scheme == "https" ? .allow : .cancel)
+  }
+
+  func download(
+    _ download: WKDownload,
+    decideDestinationUsing response: URLResponse,
+    suggestedFilename: String,
+    completionHandler: @escaping (URL?) -> Void
+  ) {
+    let leaf = suggestedFilename.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+    let cleanName = leaf.components(separatedBy: .controlCharacters)
+      .joined().trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+    let filename = cleanName.isEmpty ? "download" : cleanName
+    let temporaryDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "maam-download-\(UUID().uuidString)", isDirectory: true
+    )
+    do {
+      try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: false)
+      let file = temporaryDirectory.appendingPathComponent(filename, isDirectory: false)
+      activeDownloads[ObjectIdentifier(download)] = (download: download, file: file)
+      completionHandler(file)
+    } catch {
+      activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+      completionHandler(nil)
+      showDownloadFailure(error)
+    }
+  }
+
+  func downloadDidFinish(_ download: WKDownload) {
+    guard let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download)),
+          let file = entry.file else { return }
+    let fileManager = FileManager.default
+    defer { try? fileManager.removeItem(at: file.deletingLastPathComponent()) }
+    do {
+      let documents = try fileManager.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      let directory = documents.appendingPathComponent("Downloads", isDirectory: true)
+      try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+      let stem = file.deletingPathExtension().lastPathComponent
+      let suffix = file.pathExtension.isEmpty ? "" : ".\(file.pathExtension)"
+      var counter = 0
+      while true {
+        let name = counter == 0 ? file.lastPathComponent : "\(stem) (\(counter))\(suffix)"
+        let destination = directory.appendingPathComponent(name, isDirectory: false)
+        do {
+          try fileManager.moveItem(at: file, to: destination)
+          showDownloadMessage(
+            title: AccountSessionLanguage.text("下载完成", "Download complete"),
+            message: AccountSessionLanguage.text(
+              "已保存到「文件」→「叠号」→ Downloads：\(name)",
+              "Saved in Files → 叠号 → Downloads: \(name)"
+            )
+          )
+          return
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+          counter += 1
+        }
+      }
+    } catch {
+      showDownloadFailure(error)
+    }
+  }
+
+  func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+    if let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download)),
+       let file = entry.file {
+      try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+    }
+    let nsErr = error as NSError
+    if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+      return
+    }
+    showDownloadFailure(error)
+  }
 }
