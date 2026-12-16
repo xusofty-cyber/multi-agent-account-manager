@@ -4,6 +4,7 @@ use crate::protocol_client::{
 };
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +28,78 @@ pub struct CueIdentity {
   pub quota_text: Option<String>,
   pub quota_percent: Option<u8>,
   pub quota_detail: Option<QuotaDetail>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueAgentComputerSnapshot {
+  pub device_id: Option<String>,
+  pub name: String,
+  pub status: String,
+  pub running: bool,
+  pub screenshot_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CueInvitationInfo {
+  pub invite_code: String,
+  pub max_uses: u32,
+  pub used_count: u32,
+  pub remaining_uses: u32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CueAccountPreferences {
+  pub locale: Option<String>,
+  pub recv_ads: Option<bool>,
+  pub recv_browser_notification: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CueIdentityInfo {
+  pub user_id: Option<String>,
+  pub phone: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CueAccountSettingsPatch {
+  pub locale: Option<String>,
+  pub recv_ads: Option<bool>,
+  pub recv_browser_notification: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueAgentOverview {
+  pub agent_id: String,
+  pub session_uid: String,
+  pub name: String,
+  pub email: Option<String>,
+  pub avatar: Option<String>,
+  pub icon: Option<String>,
+  pub icon_type: Option<String>,
+  pub computer: CueAgentComputerSnapshot,
+  pub invitation: Option<CueInvitationInfo>,
+  pub preferences: CueAccountPreferences,
+  pub identity: CueIdentityInfo,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueScreenLiveConnection {
+  pub url: String,
+  pub room_name: Option<String>,
+  pub token: String,
+  pub viewer_id: String,
+  pub target_device_id: String,
+  pub device_id: String,
+  pub session_id: String,
+  pub device_name: String,
+  pub expires_in_seconds: Option<u32>,
 }
 
 fn gen_cue_id22() -> String {
@@ -589,6 +662,44 @@ fn build_cue_quota(
   (Some(plan_value), rem_pct, Some(detail))
 }
 
+fn json_string(value: &Value, keys: &[&str]) -> Option<String> {
+  keys.iter().find_map(|key| {
+    value
+      .get(*key)
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .filter(|value| !value.is_empty())
+      .map(ToString::to_string)
+  })
+}
+
+fn cue_agent_id(agent: &Value) -> Option<String> {
+  json_string(agent, &["id", "agentId", "agent_id"])
+}
+
+fn cue_agent_session_uid(agent: &Value) -> Option<String> {
+  json_string(agent, &["sessionUid", "session_uid"])
+}
+
+fn select_cue_agent<'a>(agents: &'a [Value], session_uid: Option<&str>) -> Option<&'a Value> {
+  let requested = session_uid.filter(|value| !value.trim().is_empty());
+  if let Some(uid) = requested {
+    if let Some(agent) = agents
+      .iter()
+      .find(|agent| cue_agent_session_uid(agent).as_deref() == Some(uid))
+    {
+      return Some(agent);
+    }
+  }
+  agents
+    .iter()
+    .find(|agent| {
+      agent.get("isManus").and_then(Value::as_bool).unwrap_or(false)
+        && cue_agent_session_uid(agent).is_some()
+    })
+    .or_else(|| agents.iter().find(|agent| cue_agent_session_uid(agent).is_some()))
+}
+
 fn parse_cue_agent_object(a: &Value) -> Option<crate::storage::CueAgentProfile> {
   let obj = a.as_object()?;
   let session_uid = obj
@@ -725,7 +836,499 @@ pub async fn list_cue_agents(
   ProtocolOutcome::Ok(agents)
 }
 
+fn cue_sandbox_status(raw: Option<&Value>) -> (String, bool) {
+  let numeric = raw.and_then(|value| {
+    value
+      .as_i64()
+      .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
+  });
+  let text = match numeric {
+    Some(0) => "unknown".to_string(),
+    Some(1) => "not_created".to_string(),
+    Some(2) => "creating".to_string(),
+    Some(3) => "running".to_string(),
+    Some(4) => "pausing".to_string(),
+    Some(5) => "paused".to_string(),
+    Some(6) => "resuming".to_string(),
+    Some(7) => "deleting".to_string(),
+    Some(8) => "deleted".to_string(),
+    Some(9) => "starting".to_string(),
+    Some(10) => "resetting".to_string(),
+    Some(11) => "reset_failed".to_string(),
+    Some(12) => "stopping".to_string(),
+    Some(13) => "migrating".to_string(),
+    Some(14) => "failed".to_string(),
+    _ => raw
+      .and_then(Value::as_str)
+      .unwrap_or("unknown")
+      .trim()
+      .to_ascii_lowercase()
+      .strip_prefix("agent_sandbox_status_")
+      .unwrap_or("unknown")
+      .to_string(),
+  };
+  (text.clone(), text == "running")
+}
+
+fn json_nonnegative_u32(value: &Value, keys: &[&str]) -> Option<u32> {
+  json_num(value, keys)
+    .filter(|number| number.is_finite() && *number >= 0.0)
+    .map(|number| number.round().min(u32::MAX as f64) as u32)
+}
+
+fn parse_cue_invitation(value: &Value) -> Option<CueInvitationInfo> {
+  let codes = value.get("invitationCodes")?.as_array()?;
+  let code = codes
+    .iter()
+    .find(|entry| {
+      json_nonnegative_u32(entry, &["agentsAppCodeType", "agents_app_code_type"]) == Some(1)
+        && json_string(entry, &["inviteCode", "invite_code"]).is_some()
+    })
+    .or_else(|| {
+      codes
+        .iter()
+        .find(|entry| json_string(entry, &["inviteCode", "invite_code"]).is_some())
+    })?;
+  let invite_code = json_string(code, &["inviteCode", "invite_code"])?;
+  let max_uses = json_nonnegative_u32(code, &["maxUses", "max_uses"]).unwrap_or(0);
+  let used_count = json_nonnegative_u32(code, &["usedCount", "used_count"]).unwrap_or(0);
+  Some(CueInvitationInfo {
+    invite_code,
+    max_uses,
+    used_count,
+    remaining_uses: max_uses.saturating_sub(used_count),
+  })
+}
+
+fn parse_cue_account_preferences(value: &Value) -> CueAccountPreferences {
+  CueAccountPreferences {
+    locale: json_string(value, &["locale"]).filter(|locale| !locale.is_empty()),
+    recv_ads: value.get("recvAds").and_then(Value::as_bool),
+    recv_browser_notification: value
+      .get("recvBrowserNotification")
+      .and_then(Value::as_bool),
+  }
+}
+
+async fn fetch_cue_invitation(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  token: Option<&str>,
+) -> ProtocolOutcome<Option<CueInvitationInfo>> {
+  match cue_rpc_post(
+    client,
+    cookie_header,
+    token,
+    "user.v1.UserService/ListMyAgentsAppInvitationCodes",
+    serde_json::json!({
+      "beforeId": "0",
+      "pageSize": 50
+    }),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(value) => {
+      ProtocolOutcome::Ok(parse_cue_invitation(&value))
+    }
+    ProtocolOutcome::NeedsAuth(message) => {
+      ProtocolOutcome::NeedsAuth(message)
+    }
+    ProtocolOutcome::FallbackWebView(_) => {
+      ProtocolOutcome::Ok(None)
+    }
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  }
+}
+
+async fn fetch_cue_account_preferences(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  token: Option<&str>,
+) -> ProtocolOutcome<CueAccountPreferences> {
+  match cue_rpc_post(
+    client,
+    cookie_header,
+    token,
+    "user.v1.UserService/GetUserClientConfig",
+    serde_json::json!({
+      "configKeys": [21, 30, 33]
+    }),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(value) => ProtocolOutcome::Ok(parse_cue_account_preferences(&value)),
+    ProtocolOutcome::NeedsAuth(message) => ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(_) => ProtocolOutcome::Ok(CueAccountPreferences {
+      locale: None,
+      recv_ads: None,
+      recv_browser_notification: None,
+    }),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  }
+}
+
+pub async fn update_account_settings(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  patch: CueAccountSettingsPatch,
+) -> ProtocolOutcome<CueAccountPreferences> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Cue 登录 Cookie".to_string());
+  }
+  let locale = patch.locale.map(|value| value.trim().to_string());
+  if locale
+    .as_deref()
+    .is_some_and(|value| !matches!(value, "zh-CN" | "zh-TW" | "en"))
+  {
+    return ProtocolOutcome::FallbackWebView("不支持的 Cue 账户语言".to_string());
+  }
+  if locale.is_none()
+    && patch.recv_ads.is_none()
+    && patch.recv_browser_notification.is_none()
+  {
+    return ProtocolOutcome::FallbackWebView("没有需要更新的 Cue 账户设置".to_string());
+  }
+  let token = extract_cue_token(cookie_header);
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(client) => client,
+    Err(error) => return ProtocolOutcome::FallbackWebView(error),
+  };
+  let mut body = serde_json::Map::new();
+  if let Some(locale) = locale.as_ref() {
+    body.insert("locale".to_string(), Value::String(locale.clone()));
+  }
+  if let Some(recv_ads) = patch.recv_ads {
+    body.insert("recvAds".to_string(), Value::Bool(recv_ads));
+  }
+  if let Some(recv_browser_notification) = patch.recv_browser_notification {
+    body.insert(
+      "recvBrowserNotification".to_string(),
+      Value::Bool(recv_browser_notification),
+    );
+  }
+  match cue_rpc_post(
+    &client,
+    cookie_header,
+    token.as_deref(),
+    "user.v1.UserService/SetUserClientConfig",
+    Value::Object(body),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(_) => {}
+    ProtocolOutcome::NeedsAuth(message) => return ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(message) => {
+      return ProtocolOutcome::FallbackWebView(message);
+    }
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  }
+  match fetch_cue_account_preferences(&client, cookie_header, token.as_deref()).await {
+    ProtocolOutcome::Ok(preferences) => ProtocolOutcome::Ok(preferences),
+    ProtocolOutcome::NeedsAuth(message) => ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(_) => ProtocolOutcome::Ok(CueAccountPreferences {
+      locale,
+      recv_ads: patch.recv_ads,
+      recv_browser_notification: patch.recv_browser_notification,
+    }),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  }
+}
+
+pub async fn fetch_agent_overview(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  bound_thread_url: Option<&str>,
+) -> ProtocolOutcome<CueAgentOverview> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Cue 登录 Cookie".to_string());
+  }
+  let token = extract_cue_token(cookie_header);
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(client) => client,
+    Err(error) => return ProtocolOutcome::FallbackWebView(error),
+  };
+  let agents = match list_cue_agents(proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(agents) => agents,
+    ProtocolOutcome::NeedsAuth(message) => return ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(message) => return ProtocolOutcome::FallbackWebView(message),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let requested_session_uid = bound_thread_url.and_then(extract_session_uid_from_url);
+  let agent = requested_session_uid.as_deref().and_then(|uid| agents.iter().find(|a| a.session_uid == uid)).or_else(|| agents.iter().find(|a| a.is_manus)).or_else(|| agents.first()).cloned();
+  let Some(agent) = agent else {
+    return ProtocolOutcome::FallbackWebView("Cue 未找到当前 Agent".to_string());
+  };
+  let agent_id = agent.agent_uid.clone();
+  if agent_id.trim().is_empty() {
+    return ProtocolOutcome::FallbackWebView("Cue Agent 缺少有效 ID".to_string());
+  }
+  let session_uid = requested_session_uid.unwrap_or_else(|| agent.session_uid.clone());
+  if session_uid.trim().is_empty() {
+    return ProtocolOutcome::FallbackWebView("Cue Agent 缺少会话 ID".to_string());
+  }
+  let name = if agent.name.trim().is_empty() { "Agent".to_string() } else { agent.name.clone() };
+  let email: Option<String> = None;
+  let avatar = agent.avatar_url.clone().filter(|value| {
+    value.starts_with("https://") || value.starts_with("http://") || value.starts_with("data:")
+  });
+  let icon: Option<String> = None;
+  let icon_type: Option<String> = None;
+
+  let list_computers = match cue_rpc_post(
+    &client,
+    cookie_header,
+    token.as_deref(),
+    "agents.v1.AgentComputerService/ListComputers",
+    serde_json::json!({
+      "agentId": agent_id.clone(),
+      "runtimeId": session_uid.clone(),
+      "limit": 1
+    }),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(value) => Some(value),
+    ProtocolOutcome::NeedsAuth(message) => return ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(_) => None,
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let sandbox = list_computers
+    .as_ref()
+    .and_then(|value| value.get("sandbox"));
+  let device_id = sandbox.and_then(|value| json_string(value, &["deviceId", "device_id"]));
+  let (status, running) = cue_sandbox_status(sandbox.and_then(|value| value.get("status")));
+  let computer_name = sandbox
+    .and_then(|value| json_string(value, &["name"]))
+    .unwrap_or_else(|| format!("{name}的电脑"));
+  let screenshot_data_url = if running {
+    match device_id.as_deref() {
+      Some(device_id) => match cue_rpc_post(
+        &client,
+        cookie_header,
+        token.as_deref(),
+        "api/desktop/screen-capture",
+        serde_json::json!({
+          "sessionId": session_uid.clone(),
+          "deviceId": device_id,
+          "wakeDesktop": true
+        }),
+      )
+      .await
+      {
+        ProtocolOutcome::Ok(value) => {
+          let mime = json_string(&value, &["mimeType", "mime_type"])
+            .unwrap_or_else(|| "image/jpeg".to_string());
+          json_string(&value, &["imageBase64", "image_base64"])
+            .map(|image| format!("data:{mime};base64,{image}"))
+        }
+        _ => None,
+      },
+      None => None,
+    }
+  } else {
+    None
+  };
+  let invitation = match fetch_cue_invitation(&client, cookie_header, token.as_deref()).await {
+    ProtocolOutcome::Ok(invitation) => invitation,
+    ProtocolOutcome::NeedsAuth(message) => return ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(_) => None,
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let preferences =
+    match fetch_cue_account_preferences(&client, cookie_header, token.as_deref()).await {
+      ProtocolOutcome::Ok(preferences) => preferences,
+      ProtocolOutcome::NeedsAuth(message) => return ProtocolOutcome::NeedsAuth(message),
+      ProtocolOutcome::FallbackWebView(_) => CueAccountPreferences {
+        locale: None,
+        recv_ads: None,
+        recv_browser_notification: None,
+      },
+      ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+    };
+
+  let identity = match cue_rpc_post(
+    &client,
+    cookie_header,
+    token.as_deref(),
+    "user.v1.UserService/UserInfo",
+    serde_json::json!({}),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(value) => CueIdentityInfo {
+      user_id: value
+        .get("userId")
+        .or_else(|| value.get("user_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()),
+      phone: value
+        .get("phoneNumber")
+        .or_else(|| value.get("phone"))
+        .or_else(|| value.get("phone_number"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()),
+    },
+    _ => CueIdentityInfo::default(),
+  };
+
+  ProtocolOutcome::Ok(CueAgentOverview {
+    agent_id,
+    session_uid,
+    name,
+    email,
+    avatar,
+    icon,
+    icon_type,
+    computer: CueAgentComputerSnapshot {
+      device_id,
+      name: computer_name,
+      status,
+      running,
+      screenshot_data_url,
+    },
+    invitation,
+    preferences,
+    identity,
+  })
+}
+
+pub async fn start_screen_live(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  device_id: &str,
+  device_name: &str,
+  session_id: &str,
+) -> ProtocolOutcome<CueScreenLiveConnection> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Cue 登录 Cookie".to_string());
+  }
+  let device_id = device_id.trim();
+  let session_id = session_id.trim();
+  if device_id.is_empty() || session_id.is_empty() {
+    return ProtocolOutcome::FallbackWebView("Cue 云电脑缺少设备或会话参数".to_string());
+  }
+  let token = extract_cue_token(cookie_header);
+  let client = match build_protocol_http_client(proxy_url, 170) {
+    Ok(client) => client,
+    Err(error) => return ProtocolOutcome::FallbackWebView(error),
+  };
+  let target_device_id = if device_id.starts_with("long:") { "" } else { device_id };
+  let response = match cue_rpc_post(
+    &client,
+    cookie_header,
+    token.as_deref(),
+    "device_authorization.v1.DeviceAuthorizationService/StartScreenLive",
+    serde_json::json!({
+      "targetDeviceId": target_device_id,
+      "requestControl": true,
+      "sessionId": session_id
+    }),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(value) => value,
+    ProtocolOutcome::NeedsAuth(message) => return ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(message) => return ProtocolOutcome::FallbackWebView(message),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let Some(url) = json_string(&response, &["url"]) else {
+    return ProtocolOutcome::FallbackWebView("Cue 云电脑未返回实时画面地址".to_string());
+  };
+  let Some(token) = json_string(&response, &["controlToken", "control_token"])
+    .or_else(|| json_string(&response, &["viewerToken", "viewer_token"]))
+  else {
+    return ProtocolOutcome::FallbackWebView("Cue 云电脑未返回临时访问令牌".to_string());
+  };
+  let effective_target_device_id = json_string(
+    &response,
+    &["targetDeviceId", "target_device_id"],
+  )
+  .unwrap_or_else(|| device_id.to_string());
+  ProtocolOutcome::Ok(CueScreenLiveConnection {
+    url,
+    room_name: json_string(&response, &["roomName", "room_name"]),
+    token,
+    viewer_id: json_string(&response, &["viewerId", "viewer_id"]).unwrap_or_default(),
+    target_device_id: effective_target_device_id,
+    device_id: device_id.to_string(),
+    session_id: session_id.to_string(),
+    device_name: device_name.trim().to_string(),
+    expires_in_seconds: response
+      .get("ttlSeconds")
+      .or_else(|| response.get("ttl_seconds"))
+      .and_then(Value::as_u64)
+      .and_then(|value| u32::try_from(value).ok()),
+  })
+}
+
+pub async fn keep_screen_live(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  target_device_id: &str,
+  viewer_id: &str,
+  session_id: &str,
+) -> ProtocolOutcome<()> {
+  let token = extract_cue_token(cookie_header);
+  let client = match build_protocol_http_client(proxy_url, 140) {
+    Ok(client) => client,
+    Err(error) => return ProtocolOutcome::FallbackWebView(error),
+  };
+  match cue_rpc_post(
+    &client,
+    cookie_header,
+    token.as_deref(),
+    "device_authorization.v1.DeviceAuthorizationService/KeepScreenLive",
+    serde_json::json!({
+      "targetDeviceId": target_device_id,
+      "viewerId": viewer_id,
+      "sessionId": session_id
+    }),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(_) => ProtocolOutcome::Ok(()),
+    ProtocolOutcome::NeedsAuth(message) => ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(message) => ProtocolOutcome::FallbackWebView(message),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  }
+}
+
+pub async fn stop_screen_live(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  target_device_id: &str,
+  viewer_id: &str,
+  session_id: &str,
+) -> ProtocolOutcome<()> {
+  let token = extract_cue_token(cookie_header);
+  let client = match build_protocol_http_client(proxy_url, 30) {
+    Ok(client) => client,
+    Err(error) => return ProtocolOutcome::FallbackWebView(error),
+  };
+  match cue_rpc_post(
+    &client,
+    cookie_header,
+    token.as_deref(),
+    "device_authorization.v1.DeviceAuthorizationService/StopScreenLive",
+    serde_json::json!({
+      "targetDeviceId": target_device_id,
+      "viewerId": viewer_id,
+      "sessionId": session_id
+    }),
+  )
+  .await
+  {
+    ProtocolOutcome::Ok(_) => ProtocolOutcome::Ok(()),
+    ProtocolOutcome::NeedsAuth(message) => ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(message) => ProtocolOutcome::FallbackWebView(message),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  }
+}
+
 async fn resolve_session_uid(
+  proxy_url: Option<&url::Url>,
   client: &reqwest::Client,
   cookie_header: &str,
   token: Option<&str>,
@@ -736,54 +1339,17 @@ async fn resolve_session_uid(
     return ProtocolOutcome::Ok((bound, url));
   }
 
-  let list_val = match cue_rpc_post(
-    client,
-    cookie_header,
-    token,
-    "agents.v1.AgentsService/ListAgentsV2",
-    serde_json::json!({
-      "agentsOffset": 0,
-      "agentsLimit": 100,
-      "channelsOffset": 0,
-      "channelsLimit": 1
-    }),
-  )
-  .await
-  {
-    ProtocolOutcome::Ok(v) => v,
-    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
-    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+  let agents = match list_cue_agents(proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(agents) => agents,
+    ProtocolOutcome::NeedsAuth(message) => return ProtocolOutcome::NeedsAuth(message),
+    ProtocolOutcome::FallbackWebView(message) => return ProtocolOutcome::FallbackWebView(message),
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
-
-  let agents = list_val
-    .get("agents")
-    .and_then(|v| v.as_array())
-    .cloned()
-    .unwrap_or_default();
-  let preferred = agents
-    .iter()
-    .find(|a| {
-      a.get("isManus").and_then(|v| v.as_bool()).unwrap_or(false)
-        && a
-          .get("sessionUid")
-          .and_then(|v| v.as_str())
-          .map(|s| !s.trim().is_empty())
-          .unwrap_or(false)
-    })
-    .or_else(|| {
-      agents.iter().find(|a| {
-        a.get("sessionUid")
-          .and_then(|v| v.as_str())
-          .map(|s| !s.trim().is_empty())
-          .unwrap_or(false)
-      })
-    });
+  let preferred = agents.iter().find(|a| a.is_manus).or_else(|| agents.first());
 
   if let Some(uid) = preferred
-    .and_then(|a| a.get("sessionUid"))
-    .and_then(|v| v.as_str())
-    .map(|s| s.trim().to_string())
+    .map(|a| a.session_uid.clone())
+    .filter(|s| !s.is_empty())
   {
     let url = format!("{CUE_WEB_ORIGIN}/chat/{uid}");
     return ProtocolOutcome::Ok((uid, url));
@@ -1460,7 +2026,7 @@ pub async fn send_and_stream_reply_with_meta(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(proxy_url, &client, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -1743,7 +2309,7 @@ pub async fn fetch_session_messages(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(proxy_url, &client, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -1815,7 +2381,7 @@ pub async fn run_cue_session_listener(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(proxy_url, &client, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return CueListenerOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return CueListenerOutcome::Disconnected(m),
@@ -2099,6 +2665,42 @@ mod tests {
     assert_eq!(msgs[1].id, "m2");
     assert_eq!(msgs[2].id, "m3");
     assert_eq!(latest.as_deref(), Some("m3"));
+  }
+
+  #[test]
+  fn parses_share_invitation_and_remaining_uses() {
+    let payload = serde_json::json!({
+      "invitationCodes": [
+        { "inviteCode": "OTHER", "maxUses": 9, "usedCount": 0, "agentsAppCodeType": 2 },
+        { "inviteCode": "68LBV", "maxUses": 4, "usedCount": 1, "agentsAppCodeType": 1 }
+      ]
+    });
+    assert_eq!(
+      parse_cue_invitation(&payload),
+      Some(CueInvitationInfo {
+        invite_code: "68LBV".to_string(),
+        max_uses: 4,
+        used_count: 1,
+        remaining_uses: 3,
+      })
+    );
+  }
+
+  #[test]
+  fn parses_cue_account_preferences() {
+    let payload = serde_json::json!({
+      "locale": "zh-CN",
+      "recvAds": false,
+      "recvBrowserNotification": true
+    });
+    assert_eq!(
+      parse_cue_account_preferences(&payload),
+      CueAccountPreferences {
+        locale: Some("zh-CN".to_string()),
+        recv_ads: Some(false),
+        recv_browser_notification: Some(true),
+      }
+    );
   }
 
   #[test]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-keep-cue-screen-live"
+description = "Enables the keep_cue_screen_live command without any pre-configured scope."
+commands.allow = ["keep_cue_screen_live"]
+
+[[permission]]
+identifier = "deny-keep-cue-screen-live"
+description = "Denies the keep_cue_screen_live command without any pre-configured scope."
+commands.deny = ["keep_cue_screen_live"]

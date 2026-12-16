@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-cue-cloud-computer"
+description = "Enables the open_cue_cloud_computer command without any pre-configured scope."
+commands.allow = ["open_cue_cloud_computer"]
+
+[[permission]]
+identifier = "deny-open-cue-cloud-computer"
+description = "Denies the open_cue_cloud_computer command without any pre-configured scope."
+commands.deny = ["open_cue_cloud_computer"]

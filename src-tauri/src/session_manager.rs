@@ -344,12 +344,13 @@ const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
 
 const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__maamAutoApproveWatcher) {
         window.__maamAutoApproveWatcher = true;
-        const DANGER_RE = /删除|移除|注销|清空|退出登录|退出账户|确认退出|支付|付款|购买|订阅|充值|转账|密码|更改邮箱|停用|封禁|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|password|deactivate|reset account/i;
+        const DANGER_RE = /删除|移除|注销|清空|退出登录|退出账户|确认退出|支付|付款|购买|订阅|充值|转账|(?:修改|更改|重置|找回)(?:登录)?密码|更改邮箱|停用|封禁|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|(?:change|reset|update) password|deactivate|reset account/i;
         window.__maamIsDangerText = (s) => DANGER_RE.test(String(s || ''));
         const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,24}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
-        const SINGLE_APPROVE_BTN_RE = /^(?:允许(?!.*(?:始终|总是))[^，。！？]{0,10}|本次允许|仅允许一次|批准(?!.*(?:始终|总是))[^，。！？]{0,10}|同意(?:并继续)?|确认授权|确认允许|继续执行|allow(?!\s+always)(?:\s+(?:once|this\s+time|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
-        const APPROVE_BTN_RE = /^(?:(?:允许|本次允许|仅允许一次|始终允许|总是允许|批准|始终批准)[^，。！？]{0,18}|同意(?:并继续)?|确认授权|确认允许|继续执行|(?:allow|always\s+allow|approve|always\s+approve|authorize|grant)(?:\s+[\w\s'-]{1,28})?)$/i;
+        const SINGLE_APPROVE_BTN_RE = /^(?:(?:此|本)(?:次|任务内?|会话内?)允许|允许(?!.*(?:始终|总是))[^，。！？]{0,10}|本次允许|仅允许一次|批准(?!.*(?:始终|总是))[^，。！？]{0,10}|同意(?:并继续)?|确认授权|确认允许|继续执行|allow(?!\s+always)(?:\s+(?:once|this\s+time|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
+        const APPROVE_BTN_RE = /^(?:(?:(?:此|本)(?:次|任务内?|会话内?)允许|允许|本次允许|仅允许一次|始终允许|总是允许|永久允许|一直允许|批准|始终批准|总是批准|永久批准)[^，。！？]{0,18}|同意(?:并继续)?|确认授权|确认允许|继续执行|(?:allow|always\s+allow|approve|always\s+approve|authorize|grant)(?:\s+[\w\s'-]{1,28})?)$/i;
         const REJECT_BTN_RE = /^(?:(?:拒绝|不允许|不批准)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow)(?:\s+[\w\s'-]{1,20})?|cancel|block|never|not now)$/i;
+        const ALWAYS_APPROVE_BTN_RE = /(?:始终|总是|永久|一直|always)[^，。！？]{0,12}(?:允许|批准|allow|approve)|(?:允许|批准|allow|approve)[^，。！？]{0,16}(?:始终|总是|永久|always)/i;
         const MODAL_BOX_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
         const clickedAt = new WeakMap();
         const getBtnLabel = (b) => ((b.innerText || b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
@@ -400,7 +401,8 @@ const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__maamAutoApp
                         return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !DANGER_RE.test(xLbl);
                       });
                       if (approveBtns.length > 0) {
-                        const picked = approveBtns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) || approveBtns[0];
+                        const alwaysBtn = window.__maamAutoApproveAlways === true ? boxBtns.find((x) => { const l = getBtnLabel(x); return l.length <= 40 && ALWAYS_APPROVE_BTN_RE.test(l) && !REJECT_BTN_RE.test(l) && !DANGER_RE.test(l) && !/拒绝|不允许|deny|reject|block|never/i.test(l); }) : null;
+                        const picked = alwaysBtn || approveBtns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) || approveBtns[0];
                         return { box: cur, button: picked, text: txt };
                       }
                     }
@@ -588,6 +590,24 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       }
       return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
     };
+    const formatResetAt = (value) => {
+      if (value === null || value === undefined || value === '') return null;
+      let ms = null;
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        ms = value > 100000000000 ? value : value * 1000;
+      } else if (typeof value === 'string') {
+        const numeric = Number(value);
+        ms = Number.isFinite(numeric) && numeric > 1000000000
+          ? (numeric > 100000000000 ? numeric : numeric * 1000)
+          : Date.parse(value);
+      }
+      if (!Number.isFinite(ms)) return null;
+      const d = new Date(ms);
+      if (Number.isNaN(d.getTime())) return null;
+      const pad = (n) => String(n).padStart(2, '0');
+      const hhmm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+      return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
+    };
     const mapHarkSub = (node) => {
       if (!(location.hostname || '').toLowerCase().endsWith('hark.com')) return null;
       if (!node || typeof node !== 'object') return null;
@@ -649,7 +669,7 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         return {
           planLabel: String(planName),
           planValue: planVal,
-          planSubtext: resetsAt ? ('将在 ' + new Date(resetsAt).toLocaleDateString() + ' 重置') : (u.period ? ('周期: ' + u.period) : null),
+          planSubtext: formatResetAt(resetsAt) || (u.period ? ('周期: ' + u.period) : null),
           planUsedPercent: usedPct,
           extraLabel: null,
           extraValue: null,
@@ -694,15 +714,16 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           : qStatus === 'DEPLETED' ? '已用尽'
           : qStatus === 'LOW' ? '额度偏低'
           : '额度充足');
-      let planSubtext = (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim())
+      const rawResetAt = u.resetsAt ?? u.resets_at;
+      let planSubtext = formatResetAt(rawResetAt)
+        || (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim())
         || (typeof s.status_subtitle === 'string' && s.status_subtitle.trim())
         || (typeof s.usageRowFooter === 'string' && s.usageRowFooter.trim())
         || (typeof s.usage_row_footer === 'string' && s.usage_row_footer.trim())
         || null;
       if (!planSubtext) {
-        const rawReset = u.resetsAt ?? u.resets_at;
-        if (typeof rawReset === 'number' && rawReset > 1000000000) {
-          const ms = rawReset > 100000000000 ? rawReset : rawReset * 1000;
+        if (typeof rawResetAt === 'number' && rawResetAt > 1000000000) {
+          const ms = rawResetAt > 100000000000 ? rawResetAt : rawResetAt * 1000;
           const d = new Date(ms);
           if (!Number.isNaN(d.getTime())) {
             planSubtext = '将在 ' + (d.getMonth() + 1) + '月' + d.getDate() + '日重置';
@@ -5723,12 +5744,30 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     .any(|t| contains_ascii_word_phrase(&lower, t))
 }
 
+pub(crate) static AUTO_APPROVE_ALWAYS: AtomicBool = AtomicBool::new(false);
+
+fn is_always_allow_decision(d: &str) -> bool {
+  matches!(
+    d.trim().to_ascii_lowercase().as_str(),
+    "allow_always" | "allow_always_scoped" | "always_allow" | "approve_always"
+  )
+}
+
 fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
 ) -> Option<String> {
   if is_dangerous_protocol_approval(approval) {
     return None;
+  }
+  if AUTO_APPROVE_ALWAYS.load(Ordering::SeqCst) && (provider_id.is_muse() || provider_id.is_hark()) {
+    if let Some(opt) = approval
+      .options
+      .iter()
+      .find(|o| !o.destructive && is_always_allow_decision(&o.decision))
+    {
+      return Some(opt.decision.clone());
+    }
   }
   if provider_id.is_muse() {
     for target in [
@@ -6019,6 +6058,7 @@ impl SessionManager {
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
+    AUTO_APPROVE_ALWAYS.store(loaded.store.settings.auto_approve_always, Ordering::SeqCst);
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
       .store
@@ -10390,6 +10430,278 @@ impl SessionManager {
         ],
       )
       .await
+  }
+
+  async fn cue_protocol_context(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<(AccountKey, Option<Url>, String, Option<String>), String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::cue(),
+      uuid: uuid.clone(),
+    };
+    let (proxy_url, thread_url) = {
+      let locked = self.inner.lock().await;
+      let account = locked
+        .store
+        .accounts
+        .iter()
+        .find(|account| account.provider_id == key.provider_id && account.uuid == key.uuid)
+        .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
+      if account.auth_state != AuthState::Authenticated {
+        return Err("Cue 账号尚未完成授权".to_string());
+      }
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, account)?;
+      let thread_url = locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .find(|chat| {
+          chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && chat.account_uuid == key.uuid
+        })
+        .and_then(|chat| chat.thread_url.clone());
+      (proxy_url, thread_url)
+    };
+    let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await?;
+    if crate::protocol_cue::extract_cue_token(&cookie_header).is_none() {
+      return Err("Cue 登录凭据缺失，请重新登录".to_string());
+    }
+    Ok((key, proxy_url, cookie_header, thread_url))
+  }
+
+  pub async fn get_cue_agent_overview(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<crate::protocol_cue::CueAgentOverview, String> {
+    let (_, proxy_url, cookie_header, thread_url) =
+      self.cue_protocol_context(app, raw_uuid).await?;
+    match crate::protocol_cue::fetch_agent_overview(
+      proxy_url.as_ref(),
+      &cookie_header,
+      thread_url.as_deref(),
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(overview) => Ok(overview),
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(message)
+      | crate::protocol_client::ProtocolOutcome::FallbackWebView(message) => Err(message),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+        Err(approval.summary)
+      }
+    }
+  }
+
+  pub async fn update_cue_account_settings(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    patch: crate::protocol_cue::CueAccountSettingsPatch,
+  ) -> Result<crate::protocol_cue::CueAccountPreferences, String> {
+    let (_, proxy_url, cookie_header, _) =
+      self.cue_protocol_context(app, raw_uuid).await?;
+    match crate::protocol_cue::update_account_settings(
+      proxy_url.as_ref(),
+      &cookie_header,
+      patch,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(preferences) => Ok(preferences),
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(message)
+      | crate::protocol_client::ProtocolOutcome::FallbackWebView(message) => Err(message),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+        Err(approval.summary)
+      }
+    }
+  }
+
+  pub async fn restart_cue_screen_live(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    device_id: &str,
+    device_name: &str,
+    session_id: &str,
+  ) -> Result<crate::protocol_cue::CueScreenLiveConnection, String> {
+    let (_, proxy_url, cookie_header, _) = self.cue_protocol_context(app, raw_uuid).await?;
+    match crate::protocol_cue::start_screen_live(
+      proxy_url.as_ref(),
+      &cookie_header,
+      device_id,
+      device_name,
+      session_id,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(connection) => Ok(connection),
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(message)
+      | crate::protocol_client::ProtocolOutcome::FallbackWebView(message) => Err(message),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+        Err(approval.summary)
+      }
+    }
+  }
+
+  pub async fn keep_cue_screen_live(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    target_device_id: &str,
+    viewer_id: &str,
+    session_id: &str,
+  ) -> Result<(), String> {
+    let (_, proxy_url, cookie_header, _) = self.cue_protocol_context(app, raw_uuid).await?;
+    match crate::protocol_cue::keep_screen_live(
+      proxy_url.as_ref(),
+      &cookie_header,
+      target_device_id,
+      viewer_id,
+      session_id,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(()) => Ok(()),
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(message)
+      | crate::protocol_client::ProtocolOutcome::FallbackWebView(message) => Err(message),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+        Err(approval.summary)
+      }
+    }
+  }
+
+  pub async fn stop_cue_screen_live(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    target_device_id: &str,
+    viewer_id: &str,
+    session_id: &str,
+  ) -> Result<(), String> {
+    let (_, proxy_url, cookie_header, _) = self.cue_protocol_context(app, raw_uuid).await?;
+    match crate::protocol_cue::stop_screen_live(
+      proxy_url.as_ref(),
+      &cookie_header,
+      target_device_id,
+      viewer_id,
+      session_id,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(()) => Ok(()),
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(message)
+      | crate::protocol_client::ProtocolOutcome::FallbackWebView(message) => Err(message),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
+        Err(approval.summary)
+      }
+    }
+  }
+
+  #[cfg(desktop)]
+  pub async fn open_cue_cloud_computer(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<(), String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let label = format!("cue-screen-{uuid}");
+    if let Some(existing) = app.get_webview_window(&label) {
+      let _ = existing.unminimize();
+      let _ = existing.show();
+      let _ = existing.set_focus();
+      return Ok(());
+    }
+    let overview = self.get_cue_agent_overview(app, &uuid).await?;
+    let Some(device_id) = overview.computer.device_id.as_deref() else {
+      return Err("当前 Agent 还没有可打开的云电脑，请先发起一次任务后再试".to_string());
+    };
+    let connection = self
+      .restart_cue_screen_live(
+        app,
+        &uuid,
+        device_id,
+        &overview.computer.name,
+        &overview.session_uid,
+      )
+      .await?;
+    let viewer_data = serde_json::json!({
+      "url": connection.url.clone(),
+      "token": connection.token.clone(),
+      "viewerId": connection.viewer_id.clone(),
+      "targetDeviceId": connection.target_device_id.clone(),
+      "deviceId": connection.device_id.clone(),
+      "sessionId": connection.session_id.clone(),
+      "deviceName": connection.device_name.clone(),
+      "expiresInSeconds": connection.expires_in_seconds
+    });
+    let init_script = format!(
+      "window.__CUE_SCREEN_LIVE_BOOTSTRAP = {};",
+      serde_json::to_string(&viewer_data).map_err(|error| format!("编码云电脑参数失败: {error}"))?
+    );
+    let query = url::form_urlencoded::Serializer::new(String::new())
+      .append_pair("cueCloudViewer", "1")
+      .append_pair("uuid", &uuid)
+      .finish();
+    let manager_for_close = app.state::<Arc<SessionManager>>().inner().clone();
+    let app_for_close = app.clone();
+    let uuid_for_close = uuid.clone();
+    let target_for_close = connection.target_device_id.clone();
+    let viewer_for_close = connection.viewer_id.clone();
+    let session_for_close = connection.session_id.clone();
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop_requested_for_close = Arc::clone(&stop_requested);
+    let window = match tauri::WebviewWindowBuilder::new(
+      app,
+      &label,
+      tauri::WebviewUrl::App(format!("index.html?{query}").into()),
+    )
+    .title(&connection.device_name)
+    .inner_size(1180.0, 780.0)
+    .min_inner_size(720.0, 480.0)
+    .resizable(true)
+    .center()
+    .disable_drag_drop_handler()
+    .initialization_script(init_script)
+    .build()
+    {
+      Ok(window) => window,
+      Err(error) => {
+        let _ = self
+          .stop_cue_screen_live(
+            app,
+            &uuid,
+            &connection.target_device_id,
+            &connection.viewer_id,
+            &connection.session_id,
+          )
+          .await;
+        return Err(format!("打开 Cue 云电脑窗口失败: {error}"));
+      }
+    };
+    window.on_window_event(move |event| {
+      if !matches!(event, tauri::WindowEvent::CloseRequested { .. })
+        || stop_requested_for_close.swap(true, Ordering::SeqCst)
+      {
+        return;
+      }
+      let manager = Arc::clone(&manager_for_close);
+      let app = app_for_close.clone();
+      let uuid = uuid_for_close.clone();
+      let target_device_id = target_for_close.clone();
+      let viewer_id = viewer_for_close.clone();
+      let session_id = session_for_close.clone();
+      tauri::async_runtime::spawn(async move {
+        let _ = manager
+          .stop_cue_screen_live(&app, &uuid, &target_device_id, &viewer_id, &session_id)
+          .await;
+      });
+    });
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
   }
 
   async fn read_xiaodou_cookie_header_for_key(&self, app: &AppHandle, key: &AccountKey) -> Result<String, String> {
@@ -18373,6 +18685,7 @@ impl SessionManager {
     minimize_to_tray: bool,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
+    auto_approve_always: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
     max_warm_desktop_views: Option<u8>,
     idle_reclaim_mins: Option<u16>,
@@ -18502,6 +18815,9 @@ impl SessionManager {
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
+      let next_always = auto_approve_always.unwrap_or(previous.auto_approve_always);
+      locked.store.settings.auto_approve_always = next_always;
+      AUTO_APPROVE_ALWAYS.store(next_always, Ordering::SeqCst);
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.max_warm_desktop_views = next_max_warm;
       locked.store.settings.idle_reclaim_mins = next_idle_reclaim;
@@ -18582,7 +18898,8 @@ impl SessionManager {
     #[cfg(desktop)]
     {
       let sync_js = format!(
-        "(() => {{ try {{ window.__maamAutoApprove = {}; if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        "(() => {{ try {{ window.__maamAutoApproveAlways = {}; window.__maamAutoApprove = {}; if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        if AUTO_APPROVE_ALWAYS.load(Ordering::SeqCst) { "true" } else { "false" },
         if next_auto_approve { "true" } else { "false" }
       );
       for label in &warm_labels {
@@ -23510,7 +23827,8 @@ impl SessionManager {
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .initialization_script(&format!(
-      "window.__maamAutoApprove = {}; window.__maamProtoCapture = {};",
+      "window.__maamAutoApproveAlways = {}; window.__maamAutoApprove = {}; window.__maamProtoCapture = {};",
+      if AUTO_APPROVE_ALWAYS.load(Ordering::SeqCst) { "true" } else { "false" },
       if self.auto_approve.load(Ordering::SeqCst) {
         "true"
       } else {
@@ -24872,8 +25190,9 @@ impl SessionManager {
   #[cfg(mobile)]
   fn build_mobile_session_init_script(timezone: Option<&str>, auto_approve: bool) -> Option<String> {
     let flag = if auto_approve { "true" } else { "false" };
+    let always_flag = if AUTO_APPROVE_ALWAYS.load(Ordering::SeqCst) { "true" } else { "false" };
     let approve_js = format!(
-      "(() => {{\n  if (window !== window.top) return;\n  window.__maamAutoApprove = {flag};\n{WEBVIEW_AUTO_APPROVE_WATCHER_JS}\n  if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {{\n    window.__maamScanAutoApprove();\n  }}\n}})();"
+      "(() => {{\n  if (window !== window.top) return;\n  window.__maamAutoApprove = {flag}; window.__maamAutoApproveAlways = {always_flag};\n{WEBVIEW_AUTO_APPROVE_WATCHER_JS}\n  if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {{\n    window.__maamScanAutoApprove();\n  }}\n}})();"
     );
     match timezone.map(platform::build_timezone_override_init_js) {
       Some(tz_js) if !tz_js.trim().is_empty() => Some(format!("{tz_js}\n{approve_js}")),

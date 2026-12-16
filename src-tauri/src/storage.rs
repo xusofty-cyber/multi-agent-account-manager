@@ -547,6 +547,8 @@ pub struct AppSettings {
   #[serde(default)]
   pub auto_approve: bool,
   #[serde(default)]
+  pub auto_approve_always: bool,
+  #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_max_warm_desktop_views")]
   pub max_warm_desktop_views: u8,
@@ -598,6 +600,7 @@ impl Default for AppSettings {
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
       auto_approve: false,
+      auto_approve_always: false,
       isolate_same_proxy_keep_alive: false,
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
@@ -1706,6 +1709,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.auto_approve = auto_approve;
+    }
+    if let Some(v) = settings_obj
+      .get("autoApproveAlways")
+      .or_else(|| settings_obj.get("auto_approve_always"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.auto_approve_always = v;
     }
     if let Some(isolate) = settings_obj
       .get("isolateSameProxyKeepAlive")

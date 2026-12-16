@@ -196,6 +196,51 @@ async fn refresh_cue_account_status(
 }
 
 #[tauri::command]
+async fn get_cue_agent_overview(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<protocol_cue::CueAgentOverview, String> {
+  if !webview.label().starts_with("cue-screen-") && webview.label() != "manager" {
+    return Err("仅 Cue 对话页可以读取 Agent 信息".to_string());
+  }
+  mgr.get_cue_agent_overview(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn update_cue_account_settings(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  patch: protocol_cue::CueAccountSettingsPatch,
+) -> Result<protocol_cue::CueAccountPreferences, String> {
+  if webview.label() != "manager" {
+    return Err("仅 Cue 对话页可以更新账户设置".to_string());
+  }
+  mgr.update_cue_account_settings(&app, &uuid, patch).await
+}
+
+#[tauri::command]
+async fn restart_cue_screen_live(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  device_id: String,
+  device_name: String,
+  session_id: String,
+) -> Result<protocol_cue::CueScreenLiveConnection, String> {
+  if !webview.label().starts_with("cue-screen-") {
+    return Err("仅 Cue 云电脑窗口可以重建实时连接".to_string());
+  }
+  mgr
+    .restart_cue_screen_live(&app, &uuid, &device_id, &device_name, &session_id)
+    .await
+}
+
+#[tauri::command]
 async fn sync_cue_agents(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -234,6 +279,63 @@ async fn save_cue_custom_role(
       role_prompt.as_deref(),
     )
     .await
+}
+
+#[tauri::command]
+async fn keep_cue_screen_live(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  target_device_id: String,
+  viewer_id: String,
+  session_id: String,
+) -> Result<(), String> {
+  if !webview.label().starts_with("cue-screen-") {
+    return Err("仅 Cue 云电脑窗口可以维持实时连接".to_string());
+  }
+  mgr
+    .keep_cue_screen_live(&app, &uuid, &target_device_id, &viewer_id, &session_id)
+    .await
+}
+
+#[tauri::command]
+async fn stop_cue_screen_live(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  target_device_id: String,
+  viewer_id: String,
+  session_id: String,
+) -> Result<(), String> {
+  if !webview.label().starts_with("cue-screen-") {
+    return Err("仅 Cue 云电脑窗口可以结束实时连接".to_string());
+  }
+  mgr
+    .stop_cue_screen_live(&app, &uuid, &target_device_id, &viewer_id, &session_id)
+    .await
+}
+
+#[tauri::command]
+async fn open_cue_cloud_computer(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅 Cue 对话页可以打开云电脑".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    return mgr.open_cue_cloud_computer(&app, &uuid).await;
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, uuid);
+    Err("当前平台暂不支持独立云电脑窗口".to_string())
+  }
 }
 
 #[tauri::command]
@@ -927,6 +1029,30 @@ async fn set_modal_active(
   mgr.set_modal_active(&app, active).await
 }
 
+/// 锁屏无操作检测：主窗口聚焦时返回系统最后输入 tick（覆盖账号子 WebView 内的输入），否则 None。
+#[tauri::command]
+fn get_window_last_input_tick(app: AppHandle) -> Option<u32> {
+  #[cfg(windows)]
+  {
+    use tauri::Manager;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let focused = app.get_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
+    if !focused {
+      return None;
+    }
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+      return Some(info.dwTime);
+    }
+    None
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = app;
+    None
+  }
+}
+
 #[tauri::command]
 async fn set_ui_zoom(
   app: AppHandle,
@@ -1260,6 +1386,7 @@ async fn update_app_settings(
   minimize_to_tray: bool,
   global_shortcut: String,
   auto_approve: Option<bool>,
+  auto_approve_always: Option<bool>,
   isolate_same_proxy_keep_alive: Option<bool>,
   max_warm_desktop_views: Option<u8>,
   idle_reclaim_mins: Option<u16>,
@@ -1285,6 +1412,7 @@ async fn update_app_settings(
       minimize_to_tray,
       &global_shortcut,
       auto_approve,
+      auto_approve_always,
       isolate_same_proxy_keep_alive,
       max_warm_desktop_views,
       idle_reclaim_mins,
@@ -3074,6 +3202,12 @@ pub fn run() {
       start_cue_browser_login,
       import_cue_token_or_cookies,
       refresh_cue_account_status,
+      get_cue_agent_overview,
+      update_cue_account_settings,
+      restart_cue_screen_live,
+      keep_cue_screen_live,
+      stop_cue_screen_live,
+      open_cue_cloud_computer,
       sync_cue_agents,
       select_cue_agent,
       save_cue_custom_role,
@@ -3116,6 +3250,7 @@ pub fn run() {
       pick_download_directory,
       switch_account,
       set_modal_active,
+      get_window_last_input_tick,
       set_ui_zoom,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,
