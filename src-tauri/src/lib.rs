@@ -2263,6 +2263,7 @@ async fn update_app_settings(
   auto_approve_always: Option<bool>,
   isolate_same_proxy_keep_alive: Option<bool>,
   keep_alive_chitchat_enabled: Option<bool>,
+  shared_ip_warning_enabled: Option<bool>,
   max_warm_desktop_views: Option<u8>,
   idle_reclaim_mins: Option<u16>,
   silent_sync_interval_mins: Option<u16>,
@@ -2301,6 +2302,7 @@ async fn update_app_settings(
       auto_approve_always,
       isolate_same_proxy_keep_alive,
       keep_alive_chitchat_enabled,
+      shared_ip_warning_enabled,
       max_warm_desktop_views,
       idle_reclaim_mins,
       silent_sync_interval_mins,
@@ -4636,6 +4638,8 @@ pub fn run() {
           toggle: toggle_item,
           quit: quit_item,
         });
+        #[cfg(target_os = "macos")]
+        platform::disable_macos_app_nap();
         SessionManager::register_desktop_stop_shortcut(app.handle());
 
         let saved_win_state = load_desktop_window_state(&win_state_path);

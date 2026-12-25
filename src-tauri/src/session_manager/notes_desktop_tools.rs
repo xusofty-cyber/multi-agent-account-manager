@@ -3455,6 +3455,7 @@ impl SessionManager {
     auto_approve_always: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
     keep_alive_chitchat_enabled: Option<bool>,
+    shared_ip_warning_enabled: Option<bool>,
     max_warm_desktop_views: Option<u8>,
     idle_reclaim_mins: Option<u16>,
     silent_sync_interval_mins: Option<u16>,
@@ -3554,6 +3555,7 @@ impl SessionManager {
       let next_telemetry_enabled = telemetry_enabled.unwrap_or(previous.telemetry_enabled);
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
       let next_chitchat = keep_alive_chitchat_enabled.unwrap_or(previous.keep_alive_chitchat_enabled);
+      let next_shared_ip_warning = shared_ip_warning_enabled.unwrap_or(previous.shared_ip_warning_enabled);
       let next_max_warm = max_warm_desktop_views
         .map(normalize_max_warm_desktop_views)
         .unwrap_or_else(|| normalize_max_warm_desktop_views(previous.max_warm_desktop_views));
@@ -3643,11 +3645,14 @@ impl SessionManager {
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.prevent_sleep = next_prevent_sleep;
       locked.store.settings.telemetry_enabled = next_telemetry_enabled;
+      locked.store.settings.telemetry_consent_version =
+        crate::storage::CURRENT_TELEMETRY_CONSENT_VERSION;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.auto_approve_always = auto_approve_always.unwrap_or(previous.auto_approve_always);
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.keep_alive_chitchat_enabled = next_chitchat;
+      locked.store.settings.shared_ip_warning_enabled = next_shared_ip_warning;
       locked.store.settings.max_warm_desktop_views = next_max_warm;
       locked.store.settings.idle_reclaim_mins = next_idle_reclaim;
       locked.store.settings.silent_sync_interval_mins = next_interval;
