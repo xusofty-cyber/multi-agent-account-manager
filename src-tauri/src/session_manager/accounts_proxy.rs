@@ -4622,9 +4622,11 @@ impl SessionManager {
       if let Some(c2) = l0_accs.get(1) {
         push_edge("L0-L1热备上行", c2, mgr);
       }
-      let star_layer = format!("G{gid}-组内星型");
+      let mesh_layer = format!("G{gid}-组内全互联");
+      let mut group_all: Vec<&AccountRecord> = Vec::with_capacity(2 + buckets[i].len());
+      group_all.push(mgr);
       let dep_json = if let Some(ref dep) = deputies[i] {
-        push_edge(&star_layer, mgr, dep);
+        group_all.push(dep);
         serde_json::json!({
           "alias": dep.alias,
           "uuid": dep.uuid,
@@ -4636,7 +4638,7 @@ impl SessionManager {
       let members_json: Vec<serde_json::Value> = buckets[i]
         .iter()
         .map(|m| {
-          push_edge(&star_layer, mgr, m);
+          group_all.push(m);
           serde_json::json!({
             "alias": m.alias,
             "uuid": m.uuid,
@@ -4645,6 +4647,12 @@ impl SessionManager {
           })
         })
         .collect();
+      // Intra-group full mesh: every pair in the same team connects directly (1-hop)
+      for a in 0..group_all.len() {
+        for b in (a + 1)..group_all.len() {
+          push_edge(&mesh_layer, group_all[a], group_all[b]);
+        }
+      }
       groups_json.push(serde_json::json!({
         "id": gid,
         "name": gname,
@@ -4907,7 +4915,7 @@ impl SessionManager {
         commander,
         roles,
         shared_context: format!(
-          "123人星型网络【{gid} · {raw_name}】专属工作群。主管：{mgr_alias}（对接总控云歌/云梦）；副主管：{dep_alias}（主管异常时顶替并具备跨组逃生边）。组内成员均已通过 Muse Network 与主管直连。"
+          "123人星型网络【{gid} · {raw_name}】专属工作群。主管：{mgr_alias}（对接总控云歌/云梦）；副主管：{dep_alias}（主管异常时顶替并具备跨组逃生边）。组内成员均已通过 Muse Network 两两全互联直连，可直接 1 跳对话；跨组协作经由主管/总控星型路由。"
         ),
       });
     }
