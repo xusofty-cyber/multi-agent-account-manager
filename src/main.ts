@@ -17019,7 +17019,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 }
               </div>
               <div class="muse-net-row muse-net-row-wrap muse-net-mt8">
-                <button id="muse-net-proto-pair-btn" class="btn primary" type="button" ${mNet.busy || batchRunning || activePeers.length === 0 || !mNet.hostUuid ? "disabled" : ""}>${tHtml("一键纯协议互连 ({0} 个号)", String(activePeers.length))}</button>
+                <button id="muse-net-proto-pair-btn" class="btn primary" type="button" ${mNet.busy || batchRunning || activePeers.length === 0 || !mNet.hostUuid ? "disabled" : ""}>${tHtml("后台星型批量互连 ({0} 个号)", String(activePeers.length))}</button>
+                <button id="muse-net-topo-123-btn" class="btn" type="button" ${mNet.busy || batchRunning ? "disabled" : ""} title="${tHtml("按三层抗风险星型拓扑（若无自定义配置则按当前已登录 Muse 自动生成）全自动分批建网，支持断点续传")}">${tHtml("一键建立分层星型网")}</button>
+                <button id="muse-net-sync-groups-btn" class="btn" type="button" ${mNet.busy || batchRunning ? "disabled" : ""} title="${tHtml("按星型拓扑自动创建/更新 L0 总控环、L1 主管指挥部与各业务小组群，并同步成员角色与账号分组")}">${tHtml("按星网一键建群")}</button>
+                <button id="muse-net-regen-topo-btn" class="mini-btn" type="button" ${mNet.busy || batchRunning ? "disabled" : ""} title="${tHtml("按当前全部已登录 Muse 账号重新动态计算并保存通用星型拓扑（muse-network-topology.json）")}">${tHtml("重算星网拓扑")}</button>
+              </div>
+              <div class="muse-net-row muse-net-row-wrap muse-net-mt8">
+                <input id="muse-net-proxy-yaml-input" type="text" class="input" style="flex:1;min-width:220px;" value="" placeholder="${tHtml("可选：本地 Clash YAML 路径（留空则复用已有代理池）")}" ${mNet.busy || batchRunning ? "disabled" : ""} />
+                <button id="muse-net-assign-proxies-btn" class="btn" type="button" ${mNet.busy || batchRunning ? "disabled" : ""} title="${tHtml("导入代理节点并按星网分组（L0总控 + 各业务组）一比一绑定独立节点，彻底消除同IP风险")}">${tHtml("按星网分配代理节点")}</button>
+              </div>
+              <div class="muse-net-row muse-net-row-wrap muse-net-mt8">
+                <button id="muse-net-copy-bus-btn" class="mini-btn" type="button" title="${tHtml("复制本机协议总线指令，发给挂载了 PC 节点的 Muse 即可 0 加好友直接调度全部本机账号")}">${tHtml("复制百号直通总线指令")}</button>
                 <button id="muse-net-batch-run-btn" class="btn" type="button" ${mNet.busy || batchRunning || activePeers.length === 0 || !mNet.inviteUrl.trim() ? "disabled" : ""}>${
                   batchRunning
                     ? tHtml("批量确认中...")
@@ -36956,10 +36966,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.batchIntervalSec = sec;
     museNetDraftState.batchIntervalSec = sec;
   });
-  document.querySelector("#muse-net-batch-stop-btn")?.addEventListener("click", () => {
+  document.querySelector("#muse-net-batch-stop-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "muse-network") return;
     modal.batchStopRequested = true;
     modal.batchProgressText = t("正在停止批量互连...");
+    void invoke("stop_muse_hub_batch_connect").catch(() => null);
     render();
   });
   document.querySelector("#muse-net-batch-run-btn")?.addEventListener("click", async () => {
@@ -37016,36 +37027,274 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.commTask = (ev.currentTarget as HTMLInputElement).value;
     museNetDraftState.commTask = modal.commTask;
   });
+  document.querySelector("#muse-net-assign-proxies-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "muse-network" || cur.batchRunning || cur.busy) return;
+    const yamlInput = document.querySelector<HTMLInputElement>("#muse-net-proxy-yaml-input");
+    const yamlPath = yamlInput?.value.trim() || undefined;
+    cur.busy = true;
+    cur.batchProgressText = t("正在按星网分组导入并分配独立代理节点，并同步 sing-box 运行时...");
+    render();
+    try {
+      const res = await invoke<{
+        poolName: string;
+        uniqueServerNodes: number;
+        assignedAccounts: number;
+        mappings: Array<{ group: string; accountCount: number; nodeName: string; server: string }>;
+      }>("assign_muse_topology_proxies", {
+        yamlPath,
+        poolName: "星网专属代理池",
+      });
+      if (modal === cur) {
+        cur.error = undefined;
+        cur.batchProgressText = t(
+          "星网代理分配完成：已写入「{0}」（{1} 个独立节点），为 {2} 个 Muse 账号按组绑定独立出口并启动 sing-box。",
+          res.poolName,
+          String(res.uniqueServerNodes),
+          String(res.assignedAccounts)
+        );
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (modal === cur) {
+        cur.error = msg;
+        cur.batchProgressText = t("按星网分配代理失败：{0}", msg);
+      }
+    } finally {
+      if (modal === cur) {
+        cur.busy = false;
+        render();
+      }
+    }
+  });
+  document.querySelector("#muse-net-regen-topo-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "muse-network" || cur.batchRunning || cur.busy) return;
+    cur.busy = true;
+    cur.batchProgressText = t("正在按当前全部已登录 Muse 账号动态重算抗风险分层星型拓扑...");
+    render();
+    try {
+      const res = await invoke<{
+        source: string;
+        path: string;
+        totalAccounts: number;
+        l0Count: number;
+        groupCount: number;
+        totalEdges: number;
+      }>("generate_muse_star_topology", { forceRegenerate: true });
+      if (modal === cur) {
+        cur.error = undefined;
+        cur.batchProgressText = t(
+          "已生成通用星型拓扑：{0} 个账号 → L0 总控 {1} 人 + {2} 个业务小组，共 {3} 条边（已保存至 muse-network-topology.json）。",
+          String(res.totalAccounts),
+          String(res.l0Count),
+          String(res.groupCount),
+          String(res.totalEdges)
+        );
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (modal === cur) {
+        cur.error = msg;
+        cur.batchProgressText = t("生成星网拓扑失败：{0}", msg);
+      }
+    } finally {
+      if (modal === cur) {
+        cur.busy = false;
+        render();
+      }
+    }
+  });
+  document.querySelector("#muse-net-sync-groups-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "muse-network" || cur.batchRunning || cur.busy) return;
+    cur.busy = true;
+    cur.batchProgressText = t("正在按 123 人星型拓扑自动创建 12 个工作群并写入成员分工...");
+    render();
+    try {
+      const res = await invoke<{
+        created: number;
+        updated: number;
+        totalGroups: number;
+        taggedAccounts: number;
+        groupNames: string[];
+      }>("sync_muse_topology_groups");
+      if (modal === cur) {
+        cur.error = undefined;
+        cur.batchProgressText = t(
+          "星网建群完成：新建 {0} 个 · 更新 {1} 个（共 {2} 群），并同步 {3} 个账号分组标签。请到「通讯录 / 群聊」查看。",
+          String(res.created),
+          String(res.updated),
+          String(res.totalGroups),
+          String(res.taggedAccounts)
+        );
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (modal === cur) {
+        cur.error = msg;
+        cur.batchProgressText = t("星网建群失败：{0}", msg);
+      }
+    } finally {
+      if (modal === cur) {
+        cur.busy = false;
+        render();
+      }
+    }
+  });
+  document.querySelector("#muse-net-topo-123-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "muse-network" || cur.batchRunning || cur.busy) return;
+    const intervalMs = Math.max(500, Math.min(10000, (cur.batchIntervalSec ?? 2) * 1000));
+    cur.batchRunning = true;
+    cur.batchStopRequested = false;
+    cur.error = undefined;
+    cur.batchProgressText = t("正在启动 123 人三层星型网络全自动建网 (153 条边)...");
+    render();
+    try {
+      await invoke("start_muse_topology_file_connect", {
+        concurrency: 2,
+        intervalMs,
+      });
+      while (modal === cur) {
+        const st = await invoke<{
+          running: boolean;
+          total: number;
+          skipped: number;
+          succeeded: number;
+          failed: number;
+          completed: number;
+          currentAlias: string;
+          recentErrors: string[];
+        }>("get_muse_hub_batch_status");
+        if (modal !== cur) break;
+        cur.batchRunning = st.running;
+        if (st.running) {
+          const lastErr = st.recentErrors.length > 0 ? ` · 最近失败：${st.recentErrors[st.recentErrors.length - 1]}` : "";
+          cur.batchProgressText = t(
+            "分层星型建网中：{0}/{1}（新连 {2} · 已跳过 {3} · 失败 {4}）当前：{5}{6}",
+            String(st.completed),
+            String(st.total),
+            String(st.succeeded),
+            String(st.skipped),
+            String(st.failed),
+            st.currentAlias || "...",
+            lastErr
+          );
+          render();
+          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        } else {
+          cur.batchProgressText = t(
+            "分层星型建网完成：新连 {0} · 已连跳过 {1} · 失败 {2}{3}",
+            String(st.succeeded),
+            String(st.skipped),
+            String(st.failed),
+            st.recentErrors.length > 0 ? `（最近错误：${st.recentErrors[st.recentErrors.length - 1]}）` : ""
+          );
+          cur.batchStopRequested = false;
+          render();
+          break;
+        }
+      }
+    } catch (err) {
+      if (modal === cur) {
+        cur.batchRunning = false;
+        cur.error = String(err);
+        render();
+      }
+    }
+  });
+  document.querySelector("#muse-net-copy-bus-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "muse-network") return;
+    try {
+      const info = await invoke<{ running: boolean; url: string; token: string; cachedPairs: number }>("get_muse_local_bus_info");
+      if (!info.running || !info.url) {
+        cur.batchProgressText = t("本机协议总线尚未就绪，请稍后重试");
+        render();
+        return;
+      }
+      const guide = [
+        "【本机叠号百号直通协议总线（0 加好友，可直接跨 Muse/Cue/Hark 通信）】",
+        `已缓存官方互连边数：${info.cachedPairs} 条`,
+        "你可以直接通过 shell.exec 使用预注入的环境变量 $env:DIEHAO_BUS_URL 和 $env:DIEHAO_BUS_TOKEN：",
+        `1. 查看全部在线账号：Invoke-RestMethod -Headers @{'X-Diehao-Bus-Token'=$env:DIEHAO_BUS_TOKEN} "$env:DIEHAO_BUS_URL/bus/accounts"`,
+        `2. 向指定账号发消息并收回复：Invoke-RestMethod -Method Post -ContentType 'application/json' -Headers @{'X-Diehao-Bus-Token'=$env:DIEHAO_BUS_TOKEN} -Body '{"target":"云歌","message":"请帮我..."}' "$env:DIEHAO_BUS_URL/bus/ask"`,
+        `3. 并发群发多账号：Invoke-RestMethod -Method Post -ContentType 'application/json' -Headers @{'X-Diehao-Bus-Token'=$env:DIEHAO_BUS_TOKEN} -Body '{"targets":["云歌","云川"],"message":"..."}' "$env:DIEHAO_BUS_URL/bus/broadcast"`,
+      ].join("\n");
+      await navigator.clipboard.writeText(guide);
+      cur.batchProgressText = t("已复制百号直通总线指令（已缓存 {0} 条互连边），直接发给挂载了 PC 节点的 Muse 即可使用", String(info.cachedPairs));
+      render();
+    } catch (err) {
+      cur.error = String(err);
+      render();
+    }
+  });
   document.querySelector("#muse-net-proto-pair-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "muse-network" || cur.batchRunning || cur.busy) return;
     const hostUuid = cur.hostUuid;
     const validPeers = cur.peerUuids.filter((u) => u !== hostUuid);
     if (!hostUuid || validPeers.length === 0) return;
+    const intervalMs = Math.max(500, Math.min(10000, (cur.batchIntervalSec ?? 2) * 1000));
     cur.batchRunning = true;
     cur.batchStopRequested = false;
     cur.error = undefined;
-    let okCount = 0;
-    let failCount = 0;
-    for (let i = 0; i < validPeers.length; i++) {
-      if (modal !== cur || cur.batchStopRequested) break;
-      const uid = validPeers[i];
-      const acc = state.accounts.find((a) => a.providerId === "muse" && a.uuid === uid);
-      const label = acc ? localizeAccountAlias(acc.alias) : uid.slice(0, 8);
-      cur.batchProgressText = t("正在纯协议互连「{0}」 ({1}/{2})...", label, String(i + 1), String(validPeers.length));
-      render();
-      try {
-        await invoke("connect_muse_network_pair", { hostUuid, peerUuid: uid });
-        okCount++;
-      } catch {
-        failCount++;
+    cur.batchProgressText = t("正在启动星型中枢后台并发互连 ({0} 个号)...", String(validPeers.length));
+    render();
+    try {
+      await invoke("start_muse_hub_batch_connect", {
+        hubUuid: hostUuid,
+        peerUuids: validPeers,
+        concurrency: 2,
+        intervalMs,
+      });
+      while (modal === cur) {
+        const st = await invoke<{
+          running: boolean;
+          total: number;
+          skipped: number;
+          succeeded: number;
+          failed: number;
+          completed: number;
+          currentAlias: string;
+          recentErrors: string[];
+        }>("get_muse_hub_batch_status");
+        if (modal !== cur) break;
+        cur.batchRunning = st.running;
+        if (st.running) {
+          const lastErr = st.recentErrors.length > 0 ? ` · 最近失败：${st.recentErrors[st.recentErrors.length - 1]}` : "";
+          cur.batchProgressText = t(
+            "后台星型互连中：{0}/{1}（新连 {2} · 已跳过 {3} · 失败 {4}）当前：{5}{6}",
+            String(st.completed),
+            String(st.total),
+            String(st.succeeded),
+            String(st.skipped),
+            String(st.failed),
+            st.currentAlias || "...",
+            lastErr
+          );
+          render();
+          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        } else {
+          cur.batchProgressText = t(
+            "星型批量互连完成：新连 {0} · 已连跳过 {1} · 失败 {2}{3}",
+            String(st.succeeded),
+            String(st.skipped),
+            String(st.failed),
+            st.recentErrors.length > 0 ? `（最近错误：${st.recentErrors[st.recentErrors.length - 1]}）` : ""
+          );
+          cur.batchStopRequested = false;
+          render();
+          break;
+        }
       }
-    }
-    if (modal === cur) {
-      cur.batchRunning = false;
-      cur.batchProgressText = t("纯协议互连完成：成功 {0} 个，失败 {1} 个", String(okCount), String(failCount));
-      cur.batchStopRequested = false;
-      render();
+    } catch (err) {
+      if (modal === cur) {
+        cur.batchRunning = false;
+        cur.error = String(err);
+        render();
+      }
     }
   });
   document.querySelector("#muse-net-refresh-peers-btn")?.addEventListener("click", async () => {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-muse-local-bus-info"
+description = "Enables the get_muse_local_bus_info command without any pre-configured scope."
+commands.allow = ["get_muse_local_bus_info"]
+
+[[permission]]
+identifier = "deny-get-muse-local-bus-info"
+description = "Denies the get_muse_local_bus_info command without any pre-configured scope."
+commands.deny = ["get_muse_local_bus_info"]

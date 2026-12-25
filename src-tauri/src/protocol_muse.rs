@@ -11361,12 +11361,13 @@ pub(crate) async fn confirm_muse_pending_requests(
       continue;
     };
     let path = format!("/peers/requests/{}/confirm", percent_encode_path_segment(gen_id));
+    let empty_body = serde_json::json!({});
     if let Ok((cst, _)) = daemon_json_with_retry(
       proxy_url,
       cookie_header,
       "POST",
       &path,
-      None,
+      Some(&empty_body),
       Duration::from_secs(15),
     )
     .await
@@ -11377,6 +11378,556 @@ pub(crate) async fn confirm_muse_pending_requests(
     }
   }
   Ok(confirmed)
+}
+
+fn parse_muse_peers_from_val(val: &Value) -> Vec<MusePeerContact> {
+  let Ok(root) = unwrap_muse_api_result(val) else {
+    return Vec::new();
+  };
+  let items = root
+    .get("items")
+    .and_then(|v| v.as_array())
+    .or_else(|| root.as_array())
+    .cloned()
+    .unwrap_or_default();
+  let mut peers = Vec::with_capacity(items.len());
+  for item in items {
+    let muse_id = item
+      .get("muse_id")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    if muse_id.is_empty() {
+      continue;
+    }
+    peers.push(MusePeerContact {
+      muse_id,
+      display_name: item
+        .get("display_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string(),
+      agent_name: item
+        .get("agent_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string(),
+      status: item
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .trim()
+        .to_string(),
+      trust_preset: item
+        .get("trust_preset")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string(),
+      sas_confirmed_local: item
+        .get("sas_confirmed_local")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false),
+      attested: item
+        .get("attested")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false),
+      chat_session_id: item
+        .get("chat_session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string),
+    });
+  }
+  peers
+}
+
+async fn open_muse_noise_once(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> Result<MuseNoiseConn, String> {
+  let client = build_protocol_http_client(proxy_url, 30)?;
+  match tokio::time::timeout(
+    Duration::from_secs(38),
+    connect_muse_noise(&client, proxy_url, cookie_header),
+  )
+  .await
+  {
+    Ok(ProtocolOutcome::Ok(c)) => Ok(c),
+    Ok(ProtocolOutcome::NeedsAuth(m)) => Err(format!("需要重新登录: {m}")),
+    Ok(ProtocolOutcome::FallbackWebView(m)) => Err(m),
+    Ok(ProtocolOutcome::NeedsApproval { .. }) => Err("Muse 需要安全审批".to_string()),
+    Err(_) => Err("连接 Muse VM 超时 (38s)".to_string()),
+  }
+}
+
+async fn confirm_single_generation_on_conn(
+  conn: &mut MuseNoiseConn,
+  gen_id: &str,
+) -> Result<bool, String> {
+  let encoded = percent_encode_path_segment(gen_id);
+  // 1. Official `peers.requests.confirm`: POST /peers/requests/{gen_id}/confirm with EMPTY body
+  let confirm_path = format!("/peers/requests/{encoded}/confirm");
+  let (cst, cval) = conn
+    .unary_json(SERVICE_DAEMON, "POST", &confirm_path, &[], Duration::from_secs(10))
+    .await?;
+  if (200..300).contains(&cst) {
+    return Ok(true);
+  }
+
+  // 2. Fallback to official SAS ceremony: GET /peers/requests/{gen_id}/sas -> POST .../sas/confirm
+  let sas_path = format!("/peers/requests/{encoded}/sas");
+  if let Ok((sst, sval)) = conn
+    .unary_json(SERVICE_DAEMON, "GET", &sas_path, &[], Duration::from_secs(10))
+    .await
+  {
+    if (200..300).contains(&sst) {
+      let sroot = unwrap_muse_api_result(&sval).unwrap_or(&sval);
+      if let Some(ceremony_id) = sroot
+        .get("ceremony_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        let sas_confirm_path = format!("/peers/requests/{encoded}/sas/confirm");
+        let body = serde_json::to_vec(&serde_json::json!({
+          "relationship_generation_id": gen_id,
+          "ceremony_id": ceremony_id,
+          "confirm_request_id": Uuid::new_v4().to_string(),
+        }))
+        .unwrap_or_default();
+        let (scst, scval) = conn
+          .unary_json(SERVICE_DAEMON, "POST", &sas_confirm_path, &body, Duration::from_secs(15))
+          .await?;
+        if (200..300).contains(&scst) {
+          return Ok(true);
+        }
+        let snip: String = scval.to_string().chars().take(80).collect();
+        return Err(format!("sas_confirm_http={scst}:{snip}"));
+      }
+    }
+  }
+
+  let snip: String = cval.to_string().chars().take(80).collect();
+  Err(format!("confirm_http={cst}:{snip}"))
+}
+
+fn extract_pending_gen_ids_from_peers_val(val: &Value) -> Vec<String> {
+  let Ok(root) = unwrap_muse_api_result(val) else {
+    return Vec::new();
+  };
+  let items = root
+    .get("items")
+    .and_then(|v| v.as_array())
+    .or_else(|| root.as_array())
+    .cloned()
+    .unwrap_or_default();
+  let mut out = Vec::new();
+  for item in items {
+    let status = item
+      .get("status")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim();
+    if status == "verified" {
+      continue;
+    }
+    let gen_id = item
+      .get("relationship_generation_id")
+      .or_else(|| {
+        item
+          .get("pending_request")
+          .and_then(|p| p.get("relationship_generation_id"))
+      })
+      .or_else(|| {
+        item
+          .get("disconnect_binding")
+          .and_then(|p| p.get("relationship_generation_id"))
+      })
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+    if let Some(gid) = gen_id {
+      if !out.iter().any(|x| x == gid) {
+        out.push(gid.to_string());
+      }
+    }
+  }
+  out
+}
+
+async fn confirm_pending_on_conn(conn: &mut MuseNoiseConn) -> Result<(usize, String), String> {
+  // Meta's current daemon returns 503 peer_operation_unavailable on GET /peers/requests;
+  // official Muse v7.17 reads pending relationship_generation_id from GET /peers instead.
+  let (st, val) = conn
+    .unary_json(SERVICE_DAEMON, "GET", "/peers", &[], Duration::from_secs(10))
+    .await?;
+  if !(200..300).contains(&st) {
+    let snip: String = val.to_string().chars().take(100).collect();
+    return Ok((0, format!("peers_http={st}:{snip}")));
+  }
+  let gen_ids = extract_pending_gen_ids_from_peers_val(&val);
+  if gen_ids.is_empty() {
+    // Capture first non-verified raw item snippet if any exist without relationship_generation_id
+    let sample = unwrap_muse_api_result(&val)
+      .ok()
+      .and_then(|r| r.get("items").and_then(|v| v.as_array()).or_else(|| r.as_array()))
+      .and_then(|arr| {
+        arr
+          .iter()
+          .find(|it| it.get("status").and_then(|v| v.as_str()) != Some("verified"))
+      })
+      .map(|it| it.to_string().chars().take(140).collect::<String>())
+      .unwrap_or_default();
+    return Ok((0, format!("no_gen_id:{sample}")));
+  }
+  let mut confirmed = 0usize;
+  let mut last_fail = String::new();
+  for gid in &gen_ids {
+    match confirm_single_generation_on_conn(conn, gid).await {
+      Ok(true) => confirmed += 1,
+      Ok(false) => {}
+      Err(e) => last_fail = e,
+    }
+  }
+  let diag = if last_fail.is_empty() {
+    format!("pend_n={},ok={confirmed}", gen_ids.len())
+  } else {
+    format!("pend_n={},ok={confirmed},{last_fail}", gen_ids.len())
+  };
+  Ok((confirmed, diag))
+}
+
+fn is_muse_peer_active(c: &MusePeerContact) -> bool {
+  c.status == "verified" || c.status == "confirmed_local" || c.sas_confirmed_local
+}
+
+fn extract_accept_peer_hint(aval: &Value) -> (Option<String>, Option<String>, bool) {
+  let root = unwrap_muse_api_result(aval).unwrap_or(aval);
+  let peer_id = root
+    .get("peer_muse_id")
+    .or_else(|| root.get("muse_id"))
+    .or_else(|| root.get("inviter_muse_id"))
+    .or_else(|| root.get("peer").and_then(|p| p.get("muse_id")))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let gen_id = root
+    .get("relationship_generation_id")
+    .or_else(|| {
+      root
+        .get("pending_request")
+        .and_then(|p| p.get("relationship_generation_id"))
+    })
+    .or_else(|| root.get("request_id"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let status_str = root
+    .get("status")
+    .or_else(|| root.get("peer").and_then(|p| p.get("status")))
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+  let already_active = matches!(
+    status_str.as_str(),
+    "verified" | "confirmed_local" | "already_connected" | "connected"
+  );
+  (peer_id, gen_id, already_active)
+}
+
+pub(crate) struct MusePairNoiseResult {
+  pub already_connected: bool,
+  pub invite_url: Option<String>,
+  pub invite_id: String,
+  pub host_confirmed: usize,
+  pub peer_confirmed: usize,
+  pub accept_result: Value,
+  pub peers: Vec<MusePeerContact>,
+  pub matched_peer: Option<MusePeerContact>,
+}
+
+/// Pair two Muse accounts by reusing a single Noise WS connection per side (2 handshakes total
+/// instead of 15-21), dramatically reducing latency and 429 rate-limit pressure.
+pub(crate) async fn pair_muse_accounts_over_noise(
+  host_proxy: Option<&url::Url>,
+  host_cookie: &str,
+  peer_proxy: Option<&url::Url>,
+  peer_cookie: &str,
+  peer_uid: Option<&str>,
+  peer_alias: &str,
+) -> Result<MusePairNoiseResult, String> {
+  let matches_peer = |c: &MusePeerContact| -> bool {
+    if !is_muse_peer_active(c) {
+      return false;
+    }
+    if let Some(uid) = peer_uid {
+      if !uid.trim().is_empty() && c.muse_id == uid.trim() {
+        return true;
+      }
+    }
+    !peer_alias.trim().is_empty() && c.agent_name.trim().eq_ignore_ascii_case(peer_alias.trim())
+  };
+
+  // Open both VMs in parallel (cuts cold-start wake-up time in half)
+  let (host_res, peer_res) = tokio::join!(
+    open_muse_noise_once(host_proxy, host_cookie),
+    open_muse_noise_once(peer_proxy, peer_cookie),
+  );
+  let mut host_conn = host_res.map_err(|e| format!("发起号连接失败: {e}"))?;
+  let mut peer_conn = peer_res.map_err(|e| format!("接收号连接失败: {e}"))?;
+
+  // Flush any leftover pending approval requests on both sides from previous runs first
+  let _ = confirm_pending_on_conn(&mut host_conn).await;
+  let _ = confirm_pending_on_conn(&mut peer_conn).await;
+
+  let mut before_host_active_ids: std::collections::HashSet<String> =
+    std::collections::HashSet::new();
+  if let Ok((st, val)) = host_conn
+    .unary_json(SERVICE_DAEMON, "GET", "/peers", &[], Duration::from_secs(10))
+    .await
+  {
+    if (200..300).contains(&st) {
+      let existing = parse_muse_peers_from_val(&val);
+      if let Some(matched) = existing.iter().find(|c| matches_peer(c)).cloned() {
+        return Ok(MusePairNoiseResult {
+          already_connected: true,
+          invite_url: None,
+          invite_id: String::new(),
+          host_confirmed: 0,
+          peer_confirmed: 0,
+          accept_result: Value::Null,
+          peers: existing,
+          matched_peer: Some(matched),
+        });
+      }
+      for c in &existing {
+        if is_muse_peer_active(c) {
+          before_host_active_ids.insert(c.muse_id.clone());
+        }
+      }
+    }
+  }
+
+  let mut before_peer_active_ids: std::collections::HashSet<String> =
+    std::collections::HashSet::new();
+  if let Ok((st, val)) = peer_conn
+    .unary_json(SERVICE_DAEMON, "GET", "/peers", &[], Duration::from_secs(10))
+    .await
+  {
+    if (200..300).contains(&st) {
+      for c in parse_muse_peers_from_val(&val) {
+        if is_muse_peer_active(&c) {
+          before_peer_active_ids.insert(c.muse_id);
+        }
+      }
+    }
+  }
+
+  // 1. Host creates invite on its open Noise connection
+  let invite_req = serde_json::to_vec(&serde_json::json!({
+    "create_request_id": Uuid::new_v4().to_string(),
+    "offered_preset": "restricted",
+    "short_link": true
+  }))
+  .unwrap_or_default();
+  let (ist, ival) = host_conn
+    .unary_json(SERVICE_DAEMON, "POST", "/peers/invites", &invite_req, Duration::from_secs(12))
+    .await
+    .map_err(|e| format!("创建邀请失败: {e}"))?;
+  if !(200..300).contains(&ist) {
+    return Err(format!("创建邀请失败 (HTTP {ist}): {ival}"));
+  }
+  let iroot = unwrap_muse_api_result(&ival)?;
+  let invite_id = iroot
+    .get("invite_id_b64")
+    .or_else(|| iroot.get("invite_id"))
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  let mut short_link = iroot
+    .get("short_link")
+    .or_else(|| iroot.get("url"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string);
+  let mut fragment = iroot
+    .get("fragment")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string)
+    .unwrap_or_default();
+
+  if short_link.is_none() && !invite_id.is_empty() {
+    let encoded_id = percent_encode_path_segment(&invite_id);
+    let link_path = format!("/peers/invites/{encoded_id}/link?short_link=true");
+    if let Ok((lst, lval)) = host_conn
+      .unary_json(SERVICE_DAEMON, "GET", &link_path, &[], Duration::from_secs(8))
+      .await
+    {
+      if (200..300).contains(&lst) {
+        if let Ok(lroot) = unwrap_muse_api_result(&lval) {
+          if let Some(link) = lroot
+            .get("short_link")
+            .or_else(|| lroot.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+          {
+            short_link = Some(link.to_string());
+          }
+          if fragment.is_empty() {
+            if let Some(frag) = lroot
+              .get("fragment")
+              .and_then(|v| v.as_str())
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+            {
+              fragment = frag.to_string();
+            }
+          }
+        }
+      }
+    }
+  }
+  if fragment.is_empty() {
+    if let Some(ref link) = short_link {
+      fragment = extract_invite_fragment(link);
+    }
+  }
+  let accept_target = if !fragment.trim().is_empty() {
+    extract_invite_fragment(&fragment)
+  } else {
+    extract_invite_fragment(short_link.as_deref().unwrap_or_default())
+  };
+  if accept_target.is_empty() {
+    return Err("已创建邀请但未返回有效 fragment".to_string());
+  }
+
+  // 2. Peer accepts invite on its open Noise connection
+  let accept_body = serde_json::to_vec(&serde_json::json!({ "fragment": accept_target }))
+    .unwrap_or_default();
+  let (ast, aval) = peer_conn
+    .unary_json(SERVICE_DAEMON, "POST", "/peers/invites/accept", &accept_body, Duration::from_secs(12))
+    .await
+    .map_err(|e| format!("接受邀请失败: {e}"))?;
+  if !(200..300).contains(&ast) {
+    return Err(format!("接受邀请失败 (HTTP {ast}): {aval}"));
+  }
+
+  let (accept_peer_id, accept_gen_id, accept_already_active) = extract_accept_peer_hint(&aval);
+
+  // 3. Poll confirm + verify reusing the SAME two open Noise connections (0 extra handshakes)
+  let mut host_confirmed = 0usize;
+  let mut peer_confirmed = 0usize;
+  let mut host_diag = String::new();
+  let mut peer_diag = String::new();
+  let mut updated_peers = Vec::new();
+  let mut matched_peer = None;
+
+  if let Some(ref gid) = accept_gen_id {
+    if let Ok(true) = confirm_single_generation_on_conn(&mut host_conn, gid).await {
+      host_confirmed += 1;
+    }
+    if let Ok(true) = confirm_single_generation_on_conn(&mut peer_conn, gid).await {
+      peer_confirmed += 1;
+    }
+  }
+
+  for attempt in 0..8 {
+    tokio::time::sleep(Duration::from_millis(if attempt == 0 { 800 } else { 1800 })).await;
+    if let Ok((n, d)) = confirm_pending_on_conn(&mut host_conn).await {
+      host_confirmed += n;
+      host_diag = d;
+    }
+    if let Ok((n, d)) = confirm_pending_on_conn(&mut peer_conn).await {
+      peer_confirmed += n;
+      peer_diag = d;
+    }
+    if let Ok((pst, pval)) = host_conn
+      .unary_json(SERVICE_DAEMON, "GET", "/peers", &[], Duration::from_secs(8))
+      .await
+    {
+      if (200..300).contains(&pst) {
+        updated_peers = parse_muse_peers_from_val(&pval);
+        // Match by: (1) explicit uid/alias, (2) newly appeared active muse_id on host, or (3) accept response hint
+        if let Some(m) = updated_peers
+          .iter()
+          .find(|c| {
+            matches_peer(c)
+              || (is_muse_peer_active(c) && !before_host_active_ids.contains(&c.muse_id))
+              || (is_muse_peer_active(c)
+                && accept_peer_id
+                  .as_deref()
+                  .is_some_and(|pid| c.muse_id == pid))
+          })
+          .cloned()
+        {
+          matched_peer = Some(m);
+          break;
+        }
+      }
+    }
+    // Also check peer side for a newly appeared active peer (covers cases where host already had many peers)
+    if let Ok((pst, pval)) = peer_conn
+      .unary_json(SERVICE_DAEMON, "GET", "/peers", &[], Duration::from_secs(8))
+      .await
+    {
+      if (200..300).contains(&pst) {
+        let peer_side = parse_muse_peers_from_val(&pval);
+        if let Some(m) = peer_side
+          .iter()
+          .find(|c| is_muse_peer_active(c) && !before_peer_active_ids.contains(&c.muse_id))
+          .cloned()
+        {
+          matched_peer = Some(m);
+          break;
+        }
+      }
+    }
+    if accept_already_active && attempt >= 1 {
+      break;
+    }
+  }
+
+  if matched_peer.is_none() && !accept_already_active {
+    let mut status_counts: std::collections::BTreeMap<String, usize> =
+      std::collections::BTreeMap::new();
+    for p in &updated_peers {
+      *status_counts.entry(p.status.clone()).or_insert(0) += 1;
+    }
+    let status_summary: String = status_counts
+      .iter()
+      .map(|(k, v)| format!("{k}:{v}"))
+      .collect::<Vec<_>>()
+      .join(",");
+    return Err(format!(
+      "服务端待确认（peers={} [{}] | host:{host_diag} | peer:{peer_diag}）",
+      updated_peers.len(),
+      status_summary,
+    ));
+  }
+
+  Ok(MusePairNoiseResult {
+    already_connected: false,
+    invite_url: short_link,
+    invite_id,
+    host_confirmed,
+    peer_confirmed,
+    accept_result: aval,
+    peers: updated_peers,
+    matched_peer,
+  })
 }
 
 #[cfg(test)]

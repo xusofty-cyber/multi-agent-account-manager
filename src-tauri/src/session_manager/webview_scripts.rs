@@ -5778,8 +5778,72 @@ pub(super) const MUSE_PEER_MENTION_INIT_JS: &str = r#"(() => {
   if (window.__maamMuseMentionInstalled) return;
   window.__maamMuseMentionInstalled = true;
   window.__maamMusePeers = Array.isArray(window.__maamMusePeers) ? window.__maamMusePeers : [];
+  window.__maamMuseBus = window.__maamMuseBus || null;
   window.__maamSetMusePeers = (list) => {
     window.__maamMusePeers = Array.isArray(list) ? list : [];
+  };
+  window.__maamSetMuseBus = (cfg) => {
+    window.__maamMuseBus = cfg || null;
+  };
+
+  let toastEl = null;
+  const showToast = (msg, durationMs = 2400) => {
+    try {
+      if (!toastEl) {
+        toastEl = document.createElement('div');
+        toastEl.style.cssText = 'position:fixed;right:16px;bottom:76px;z-index:2147483647;background:rgba(24,27,36,0.94);color:#e5e7eb;border:1px solid rgba(56,189,248,0.45);border-radius:8px;padding:7px 12px;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,0.4);pointer-events:none;';
+        document.body.appendChild(toastEl);
+      }
+      toastEl.textContent = msg;
+      toastEl.style.display = 'block';
+      clearTimeout(toastEl.__t);
+      if (durationMs > 0) {
+        toastEl.__t = setTimeout(() => { if (toastEl) toastEl.style.display = 'none'; }, durationMs);
+      }
+    } catch {}
+  };
+
+  const pairWaiters = new Map();
+  window.__maamResolveMusePair = (reqId, payload) => {
+    const fn = pairWaiters.get(reqId);
+    if (fn) {
+      pairWaiters.delete(reqId);
+      try { fn(payload); } catch {}
+    }
+  };
+
+  const ensurePeerPairedLazy = async (peer) => {
+    if (!peer || !peer.uuid) return;
+    const reqId = `mp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    showToast(`正在检查/自动互连「${peer.alias}」...`, 0);
+    const result = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pairWaiters.delete(reqId);
+        resolve({ ok: false, timeout: true });
+      }, 18000);
+      pairWaiters.set(reqId, (payload) => {
+        clearTimeout(timer);
+        resolve(payload || { ok: false });
+      });
+      try {
+        location.href = `diehao-muse-pair://ensure?id=${encodeURIComponent(reqId)}&peer=${encodeURIComponent(peer.uuid)}`;
+      } catch {
+        clearTimeout(timer);
+        pairWaiters.delete(reqId);
+        resolve({ ok: false });
+      }
+    });
+    if (result && result.ok) {
+      if (result.status === 'cached_connected') {
+        if (toastEl) toastEl.style.display = 'none';
+      } else {
+        showToast(`已自动互连「${peer.alias}」，正在发送...`, 2200);
+      }
+    } else if (result && result.error) {
+      showToast(`自动互连提示：${String(result.error).slice(0, 60)}`, 3000);
+    } else {
+      if (toastEl) toastEl.style.display = 'none';
+    }
   };
 
   const isMuseHost = () => {
@@ -6031,17 +6095,19 @@ pub(super) const MUSE_PEER_MENTION_INIT_JS: &str = r#"(() => {
       ev.stopImmediatePropagation();
       const enriched = `${val.trim()}\n${formatPeerTag(peer)}`;
       setComposerValue(el, enriched);
-      requestAnimationFrame(() => {
-        const sendBtn = findSendButton(el);
-        if (sendBtn) {
-          bypassClick = true;
-          sendBtn.click();
-          setTimeout(() => { bypassClick = false; }, 120);
-        } else {
-          bypassEnter = true;
-          el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-          setTimeout(() => { bypassEnter = false; }, 120);
-        }
+      void ensurePeerPairedLazy(peer).finally(() => {
+        requestAnimationFrame(() => {
+          const sendBtn = findSendButton(el);
+          if (sendBtn) {
+            bypassClick = true;
+            sendBtn.click();
+            setTimeout(() => { bypassClick = false; }, 120);
+          } else {
+            bypassEnter = true;
+            el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+            setTimeout(() => { bypassEnter = false; }, 120);
+          }
+        });
       });
     }
   }, true);
@@ -6064,10 +6130,12 @@ pub(super) const MUSE_PEER_MENTION_INIT_JS: &str = r#"(() => {
     ev.stopImmediatePropagation();
     const enriched = `${val.trim()}\n${formatPeerTag(peer)}`;
     setComposerValue(composer, enriched);
-    requestAnimationFrame(() => {
-      bypassClick = true;
-      btn.click();
-      setTimeout(() => { bypassClick = false; }, 120);
+    void ensurePeerPairedLazy(peer).finally(() => {
+      requestAnimationFrame(() => {
+        bypassClick = true;
+        btn.click();
+        setTimeout(() => { bypassClick = false; }, 120);
+      });
     });
   }, true);
 })();"#;

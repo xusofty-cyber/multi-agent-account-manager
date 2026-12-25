@@ -485,7 +485,7 @@ pub fn build_register_capabilities_payload(node_id: &str, display_name: &str) ->
       "supports_background_execution": true
     },
     "shell.exec": {
-      "description": "Run a shell command (PowerShell on Windows) in an optional working directory and return exit_code, stdout, and stderr.",
+      "description": "Run a shell command (PowerShell on Windows) in an optional working directory and return exit_code, stdout, and stderr. Env vars DIEHAO_BUS_URL and DIEHAO_BUS_TOKEN are pre-injected so you can directly list or message all local Muse/AI accounts without Muse Network pairing: GET $env:DIEHAO_BUS_URL/bus/accounts, POST $env:DIEHAO_BUS_URL/bus/ask ({target,message}), POST $env:DIEHAO_BUS_URL/bus/broadcast ({targets,message}) with header X-Diehao-Bus-Token: $env:DIEHAO_BUS_TOKEN.",
       "required": {
         "command": {
           "type": ARG_TYPE_STRING,
@@ -2602,6 +2602,10 @@ fn execute_command_sync(
       };
       if let Some(ref cwd) = cwd_opt {
         cmd.current_dir(cwd);
+      }
+      if let Some((bus_url, bus_token)) = crate::muse_bus::MuseLocalBus::global().url_and_token() {
+        cmd.env("DIEHAO_BUS_URL", bus_url);
+        cmd.env("DIEHAO_BUS_TOKEN", bus_token);
       }
       cmd.stdout(std::process::Stdio::piped());
       cmd.stderr(std::process::Stdio::piped());

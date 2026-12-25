@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-generate-muse-star-topology"
+description = "Enables the generate_muse_star_topology command without any pre-configured scope."
+commands.allow = ["generate_muse_star_topology"]
+
+[[permission]]
+identifier = "deny-generate-muse-star-topology"
+description = "Denies the generate_muse_star_topology command without any pre-configured scope."
+commands.deny = ["generate_muse_star_topology"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-start-muse-hub-batch-connect"
+description = "Enables the start_muse_hub_batch_connect command without any pre-configured scope."
+commands.allow = ["start_muse_hub_batch_connect"]
+
+[[permission]]
+identifier = "deny-start-muse-hub-batch-connect"
+description = "Denies the start_muse_hub_batch_connect command without any pre-configured scope."
+commands.deny = ["start_muse_hub_batch_connect"]

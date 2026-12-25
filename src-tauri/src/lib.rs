@@ -19,6 +19,7 @@ mod protocol_dot;
 mod protocol_gemini;
 mod protocol_hark;
 mod muse_auto_relogin;
+mod muse_bus;
 mod muse_node;
 mod muse_relay;
 mod protocol_muse;
@@ -1727,6 +1728,106 @@ async fn send_muse_network_message(
       &task,
       mode.as_deref().unwrap_or("auto"),
     )
+    .await
+}
+
+#[tauri::command]
+async fn start_muse_hub_batch_connect(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  hub_uuid: String,
+  peer_uuids: Vec<String>,
+  concurrency: Option<usize>,
+  interval_ms: Option<u64>,
+) -> Result<crate::muse_bus::MuseHubBatchStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动批量互连".to_string());
+  }
+  mgr
+    .start_muse_hub_batch_connect(&app, hub_uuid, peer_uuids, concurrency, interval_ms)
+    .await
+}
+
+#[tauri::command]
+async fn stop_muse_hub_batch_connect(
+  mgr: State<'_, Arc<SessionManager>>,
+) -> Result<crate::muse_bus::MuseHubBatchStatus, String> {
+  Ok(mgr.stop_muse_hub_batch_connect())
+}
+
+#[tauri::command]
+async fn get_muse_hub_batch_status(
+  mgr: State<'_, Arc<SessionManager>>,
+) -> Result<crate::muse_bus::MuseHubBatchStatus, String> {
+  Ok(mgr.get_muse_hub_batch_status())
+}
+
+#[tauri::command]
+async fn get_muse_local_bus_info(
+  mgr: State<'_, Arc<SessionManager>>,
+) -> Result<crate::muse_bus::MuseBusInfo, String> {
+  Ok(mgr.get_muse_local_bus_info())
+}
+
+#[tauri::command]
+async fn start_muse_topology_file_connect(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  concurrency: Option<usize>,
+  interval_ms: Option<u64>,
+) -> Result<crate::muse_bus::MuseHubBatchStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动拓扑批量互连".to_string());
+  }
+  mgr
+    .start_muse_topology_file_connect(&app, concurrency, interval_ms)
+    .await
+}
+
+#[tauri::command]
+async fn sync_muse_topology_groups(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以按星网同步建群".to_string());
+  }
+  mgr.sync_muse_topology_groups(&app).await
+}
+
+#[tauri::command]
+async fn generate_muse_star_topology(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  force_regenerate: Option<bool>,
+  group_size: Option<usize>,
+  l0_count: Option<usize>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以生成星型网络拓扑".to_string());
+  }
+  mgr
+    .generate_muse_star_topology(force_regenerate, group_size, l0_count)
+    .await
+}
+
+#[tauri::command]
+async fn assign_muse_topology_proxies(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  yaml_path: Option<String>,
+  pool_id: Option<String>,
+  pool_name: Option<String>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以按星网分配代理节点".to_string());
+  }
+  mgr
+    .assign_muse_topology_proxies(&app, yaml_path, pool_id, pool_name)
     .await
 }
 
@@ -4933,6 +5034,10 @@ pub fn run() {
           site_adapters::sync_remote_adapters(adapters_dir).await;
         });
       }
+      if let Ok(bus_data_dir) = app.path().app_data_dir() {
+        crate::muse_bus::MusePeerGraph::global().init_storage(&bus_data_dir);
+      }
+      crate::muse_bus::MuseLocalBus::global().start(app.handle().clone(), Arc::clone(&session_mgr));
       session_mgr.start_observability_loop();
       tauri::async_runtime::spawn(async move {
         mgr_for_boot.run_startup_tasks(&app_for_boot).await;
@@ -5039,6 +5144,14 @@ pub fn run() {
       get_muse_network_peers,
       connect_muse_network_pair,
       send_muse_network_message,
+      start_muse_hub_batch_connect,
+      stop_muse_hub_batch_connect,
+      get_muse_hub_batch_status,
+      get_muse_local_bus_info,
+      start_muse_topology_file_connect,
+      sync_muse_topology_groups,
+      generate_muse_star_topology,
+      assign_muse_topology_proxies,
       set_ui_zoom,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,

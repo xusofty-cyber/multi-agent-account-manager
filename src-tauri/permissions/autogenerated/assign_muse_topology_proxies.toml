@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-assign-muse-topology-proxies"
+description = "Enables the assign_muse_topology_proxies command without any pre-configured scope."
+commands.allow = ["assign_muse_topology_proxies"]
+
+[[permission]]
+identifier = "deny-assign-muse-topology-proxies"
+description = "Denies the assign_muse_topology_proxies command without any pre-configured scope."
+commands.deny = ["assign_muse_topology_proxies"]

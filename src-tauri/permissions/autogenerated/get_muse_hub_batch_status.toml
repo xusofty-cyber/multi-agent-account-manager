@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-muse-hub-batch-status"
+description = "Enables the get_muse_hub_batch_status command without any pre-configured scope."
+commands.allow = ["get_muse_hub_batch_status"]
+
+[[permission]]
+identifier = "deny-get-muse-hub-batch-status"
+description = "Denies the get_muse_hub_batch_status command without any pre-configured scope."
+commands.deny = ["get_muse_hub_batch_status"]
