@@ -721,6 +721,11 @@ type ModalMode =
       accountNodeDraft: Record<string, string>;
       batchNodeDraft: string;
       autoAssignWarn?: boolean;
+      accountProviderFilter?: string;
+      assignPanelOpen?: boolean;
+      assignNodeIds?: string[];
+      assignNodeFilter?: string;
+      assignFeedback?: string;
       sourceTab: "sub" | "manual";
       subUrlDraft: string;
       subFilterDraft: string;
@@ -17445,7 +17450,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               <input id="pool-sub-filter-input" class="modal-input" maxlength="80" placeholder="${tHtml("按地区/关键词过滤，如：美国|日本|新加坡")}" value="${escapeHtml(ppModal.subFilterDraft)}" ${busyPool ? "disabled" : ""} />
                               <button id="pool-sub-select-matched-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅选匹配")}</button>
                               <button id="pool-sub-select-all-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("全选")}</button>
-                              <button id="pool-sub-clear-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("清空")}</button>
+                              <button id="pool-sub-clear-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("取消全选")}</button>
                               ${hasSubLatencies ? `<span class="modal-hint pool-sub-ok-hint">${tHtml("可用 {0}/{1}", subOkCount, subTestValues.length)}</span><button id="pool-sub-keep-ok-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅留可用")}</button><button id="pool-sub-sort-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("按延迟")}</button>` : ""}
                             </div>
                             <div id="pool-telemetry-host">${renderPoolTelemetryHtml()}</div>
@@ -17524,15 +17529,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
             </div>
             <div class="proxy-pool-col">
-              <div class="pool-label-row">
-                <span class="modal-desc">${tHtml("手动分配账号节点（已选 {0} / {1}）", ppModal.selectedAccounts.length, poolAccounts.length)}</span>
-                <div class="pool-quick-actions">
-                  <button id="pool-select-all-btn" class="mini-link-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("全选")}</button>
-                  <button id="pool-select-unassigned-btn" class="mini-link-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("仅未配代理")}</button>
-                  <button id="pool-clear-select-btn" class="mini-link-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("清空")}</button>
-                </div>
-              </div>
               ${(() => {
+                const activeProviderFilter = ppModal.accountProviderFilter || "all";
+                const providerCounts = new Map<string, number>();
+                for (const acc of poolAccounts) {
+                  providerCounts.set(acc.providerId, (providerCounts.get(acc.providerId) ?? 0) + 1);
+                }
+                const providerEntries = Array.from(providerCounts.entries());
+                const visiblePoolAccounts =
+                  activeProviderFilter === "all"
+                    ? poolAccounts
+                    : poolAccounts.filter((acc) => acc.providerId === activeProviderFilter);
+                const visibleSelectedAccounts = visiblePoolAccounts.filter((acc) =>
+                  ppModal.selectedAccounts.some((k) => isSameKey(k, acc))
+                );
                 const draftManualLines = ppModal.proxiesDraft
                   .split(/\r?\n/)
                   .map((s) => s.trim())
@@ -17551,6 +17561,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       : t("[手动] {0}", p),
                   })),
                 ];
+                const allDraftNodeIdSet = new Set(draftNodeOptions.map((o) => o.id));
+                const rawAssignIds =
+                  ppModal.assignNodeIds === undefined
+                    ? draftNodeOptions.map((o) => o.id)
+                    : ppModal.assignNodeIds.filter((id) => allDraftNodeIdSet.has(id));
+                const assignSelectedSet = new Set(rawAssignIds);
+                const assignFilterRaw = (ppModal.assignNodeFilter ?? "").trim();
+                const assignFilterTerms = assignFilterRaw
+                  ? assignFilterRaw
+                      .split(/[|,\s]+/)
+                      .map((s) => s.trim().toLowerCase())
+                      .filter(Boolean)
+                  : [];
+                const visibleAssignNodeOptions =
+                  assignFilterTerms.length === 0
+                    ? draftNodeOptions
+                    : draftNodeOptions.filter((opt) => {
+                        const low = opt.label.toLowerCase();
+                        return assignFilterTerms.some((term) => low.includes(term));
+                      });
                 const nodeAssignCounts = new Map<string, number>();
                 let anyAutoAssigned = false;
                 for (const k of ppModal.selectedAccounts) {
@@ -17561,6 +17591,31 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     anyAutoAssigned = true;
                   }
                 }
+                const headerRow = `
+                  <div class="pool-label-row">
+                    <span class="modal-desc">${tHtml("手动分配账号节点（已选 {0} / {1}）", ppModal.selectedAccounts.length, poolAccounts.length)}</span>
+                    <div class="pool-quick-actions">
+                      <button id="pool-select-all-btn" class="mini-link-btn" type="button" ${saving || visiblePoolAccounts.length === 0 ? "disabled" : ""}>${tHtml("全选")}</button>
+                      <button id="pool-deselect-visible-btn" class="mini-link-btn" type="button" ${saving || visibleSelectedAccounts.length === 0 ? "disabled" : ""}>${tHtml("取消全选")}</button>
+                      <button id="pool-select-unassigned-btn" class="mini-link-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("仅未配代理")}</button>
+                      <button id="pool-clear-select-btn" class="mini-link-btn" type="button" ${saving || ppModal.selectedAccounts.length === 0 ? "disabled" : ""}>${tHtml("清空全部")}</button>
+                    </div>
+                  </div>
+                `;
+                const providerFilterRow =
+                  providerEntries.length > 1
+                    ? `
+                      <div class="pool-provider-filter-row" role="tablist" aria-label="${tHtml("按平台类别过滤账号")}">
+                        <button class="pool-provider-pill ${activeProviderFilter === "all" ? "active" : ""}" data-pool-account-provider="all" type="button" ${saving ? "disabled" : ""}>${tHtml("全部")} (${poolAccounts.length})</button>
+                        ${providerEntries
+                          .map(([pid, cnt]) => {
+                            const pName = providerMap.get(pid as ProviderId) ?? pid;
+                            return `<button class="pool-provider-pill ${activeProviderFilter === pid ? "active" : ""}" data-pool-account-provider="${escapeHtml(pid)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(pName)} (${cnt})</button>`;
+                          })
+                          .join("")}
+                      </div>
+                    `
+                    : "";
                 const batchRow =
                   draftNodeOptions.length > 0
                     ? `
@@ -17573,20 +17628,65 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             )
                             .join("")}
                         </select>
-                        <button id="pool-batch-apply-node-btn" class="mini-link-btn" type="button" ${saving || ppModal.selectedAccounts.length === 0 ? "disabled" : ""}>${tHtml("批量指定")}</button>
-                        <button id="pool-auto-assign-btn" class="mini-link-btn warn" type="button" ${saving || ppModal.selectedAccounts.length === 0 ? "disabled" : ""}>${tHtml("自动分散（不建议）")}</button>
+                        <button id="pool-batch-apply-node-btn" class="mini-link-btn" type="button" ${saving || visibleSelectedAccounts.length === 0 ? "disabled" : ""}>${tHtml("批量指定")}</button>
+                        <button id="pool-auto-assign-btn" class="mini-link-btn warn" type="button" ${saving || visibleSelectedAccounts.length === 0 ? "disabled" : ""}>${tHtml("自动分散（不建议）")}</button>
+                        <button id="pool-toggle-multi-assign-btn" class="btn mini-test-btn ${ppModal.assignPanelOpen ? "primary" : ""}" type="button" ${saving ? "disabled" : ""}>${ppModal.assignPanelOpen ? tHtml("收起多代理分配") : tHtml("多代理一键平均分配")}</button>
                       </div>
                     `
                     : "";
+                const activeScopeLabel =
+                  activeProviderFilter === "all"
+                    ? t("全部类别")
+                    : (providerMap.get(activeProviderFilter as ProviderId) ?? activeProviderFilter);
+                const multiAssignPanel =
+                  ppModal.assignPanelOpen && draftNodeOptions.length > 0
+                    ? `
+                      <div class="pool-multi-assign-panel">
+                        <div class="pool-multi-assign-head">
+                          <span class="modal-hint" style="margin:0;">${tHtml("勾选多个代理（已选 {0} / {1}），平均分配到「{2}」已选的 {3} 个账号", rawAssignIds.length, draftNodeOptions.length, activeScopeLabel, visibleSelectedAccounts.length)}</span>
+                          <div class="pool-quick-actions">
+                            <button id="pool-assign-nodes-select-all-btn" class="mini-link-btn" type="button" ${saving || visibleAssignNodeOptions.length === 0 ? "disabled" : ""}>${tHtml("全选代理")}</button>
+                            <button id="pool-assign-nodes-clear-btn" class="mini-link-btn" type="button" ${saving || rawAssignIds.length === 0 ? "disabled" : ""}>${tHtml("取消全选代理")}</button>
+                          </div>
+                        </div>
+                        <div class="sync-inline-row" style="margin-bottom:6px;">
+                          <input id="pool-assign-node-filter" class="modal-input" maxlength="80" placeholder="${tHtml("过滤代理，如：新加坡|日本|美国")}" value="${escapeHtml(ppModal.assignNodeFilter ?? "")}" ${saving ? "disabled" : ""} />
+                          <button id="pool-multi-apply-balanced-btn" class="btn primary mini-test-btn" type="button" ${saving || rawAssignIds.length === 0 || visibleSelectedAccounts.length === 0 ? "disabled" : ""}>${tHtml("一键平均分配")}</button>
+                        </div>
+                        <div class="pool-multi-assign-list">
+                          ${
+                            visibleAssignNodeOptions.length === 0
+                              ? `<div class="modal-hint">${tHtml("无匹配代理节点")}</div>`
+                              : visibleAssignNodeOptions
+                                  .map((opt) => {
+                                    const isChecked = assignSelectedSet.has(opt.id);
+                                    const cnt = nodeAssignCounts.get(opt.id) ?? 0;
+                                    return `
+                                      <label class="pool-multi-assign-item ${isChecked ? "checked" : ""}">
+                                        <input type="checkbox" data-pool-assign-node-id="${escapeHtml(opt.id)}" ${isChecked ? "checked" : ""} ${saving ? "disabled" : ""} />
+                                        <span class="pool-multi-assign-label" title="${escapeHtml(opt.label)}">${escapeHtml(opt.label)}</span>
+                                        ${cnt > 0 ? `<span class="pool-acc-tag">${tHtml("{0}号", cnt)}</span>` : ""}
+                                      </label>
+                                    `;
+                                  })
+                                  .join("")
+                          }
+                        </div>
+                      </div>
+                    `
+                    : "";
+                const assignFeedbackHtml = ppModal.assignFeedback
+                  ? `<div class="pool-assign-feedback">${escapeHtml(ppModal.assignFeedback)}</div>`
+                  : "";
                 const warnHint =
                   (ppModal.autoAssignWarn || (anyAutoAssigned && !ppModal.dynamicRotatingDraft)) &&
                   ppModal.selectedAccounts.length > 0
                     ? `<div class="pool-warn-hint">${tHtml("不建议自动分配：节点增减可能导致账号 IP 漂移，推荐手动为每个账号固定节点（多号可共用）。")}</div>`
                     : "";
                 const listHtml =
-                  poolAccounts.length === 0
-                    ? `<div class="modal-hint">${tHtml("暂无可绑定账号")}</div>`
-                    : poolAccounts
+                  visiblePoolAccounts.length === 0
+                    ? `<div class="modal-hint">${tHtml("当前类别暂无可绑定账号")}</div>`
+                    : visiblePoolAccounts
                         .map((acc) => {
                           const accKeyStr = proxyHealthKey(acc.providerId, acc.uuid);
                           const checked = ppModal.selectedAccounts.some((k) => isSameKey(k, acc));
@@ -17651,7 +17751,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           `;
                         })
                         .join("");
-                return `${batchRow}${warnHint}<div class="pool-account-list">${listHtml}</div>`;
+                return `${headerRow}${providerFilterRow}${batchRow}${multiAssignPanel}${assignFeedbackHtml}${warnHint}<div class="pool-account-list">${listHtml}</div>`;
               })()}
               <div class="modal-hint">${tHtml(
                 "已取消自动故障切换：账号固定走所选节点，节点不通时报错拦截不切 IP、不走直连；多账号可手动共用同一节点。",
@@ -31814,24 +31914,109 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return [...sub, ...manual];
     };
 
+    const getFilteredPoolAccounts = () => {
+      if (modal.kind !== "proxy-pool") return [];
+      const pf = modal.accountProviderFilter || "all";
+      return pf === "all"
+        ? state.accounts
+        : state.accounts.filter((a) => a.providerId === pf);
+    };
+
+    const getVisibleSelectedPoolAccounts = () => {
+      if (modal.kind !== "proxy-pool") return [];
+      const pf = modal.accountProviderFilter || "all";
+      return pf === "all"
+        ? modal.selectedAccounts
+        : modal.selectedAccounts.filter((k) => k.providerId === pf);
+    };
+
+    const getCurrentDraftNodeEntries = (): { id: string; label: string }[] => {
+      if (modal.kind !== "proxy-pool") return [];
+      const manual = modal.proxiesDraft
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s && !s.startsWith("#"))
+        .map((p) => ({
+          id: `manual:${p}`,
+          label: /^(vless|vmess|ss|ssr|trojan|hysteria2|hy2|tuic|anytls):\/\//i.test(p)
+            ? formatManualProxyShortLabel(p)
+            : `[手动] ${p}`,
+        }));
+      const sub = modal.subNodes
+        .filter((n) => n.enabled)
+        .map((n) => ({ id: n.id, label: `[${n.protocol.toUpperCase()}] ${n.name}` }));
+      return [...sub, ...manual];
+    };
+
+    const getFilteredAssignNodeIds = (): string[] => {
+      if (modal.kind !== "proxy-pool") return [];
+      const entries = getCurrentDraftNodeEntries();
+      const raw = (modal.assignNodeFilter ?? "").trim();
+      if (!raw) return entries.map((e) => e.id);
+      const terms = raw
+        .split(/[|,\s]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (terms.length === 0) return entries.map((e) => e.id);
+      return entries
+        .filter((e) => {
+          const low = e.label.toLowerCase();
+          return terms.some((term) => low.includes(term));
+        })
+        .map((e) => e.id);
+    };
+
+    document.querySelectorAll<HTMLButtonElement>("[data-pool-account-provider]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "proxy-pool") return;
+        modal.accountProviderFilter = btn.dataset.poolAccountProvider || "all";
+        modal.assignFeedback = "";
+        render();
+      });
+    });
+
     document.querySelector("#pool-select-all-btn")?.addEventListener("click", () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool") return;
       const defaultNode = cur.batchNodeDraft || getCurrentDraftNodeIds()[0] || "";
-      cur.selectedAccounts = state.accounts.map((a) => {
+      const visibleAccs = getFilteredPoolAccounts();
+      const nextMap = new Map<string, AccountKey>();
+      for (const k of cur.selectedAccounts) {
+        nextMap.set(proxyHealthKey(k.providerId, k.uuid), k);
+      }
+      for (const a of visibleAccs) {
         const k = proxyHealthKey(a.providerId, a.uuid);
         if (!(k in cur.accountNodeDraft)) {
           cur.accountNodeDraft[k] = defaultNode;
         }
-        return { providerId: a.providerId, uuid: a.uuid };
-      });
+        nextMap.set(k, { providerId: a.providerId, uuid: a.uuid });
+      }
+      cur.selectedAccounts = Array.from(nextMap.values());
+      cur.assignFeedback = "";
+      render();
+    });
+    document.querySelector("#pool-deselect-visible-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "proxy-pool") return;
+      const visibleKeys = new Set(
+        getFilteredPoolAccounts().map((a) => proxyHealthKey(a.providerId, a.uuid))
+      );
+      cur.selectedAccounts = cur.selectedAccounts.filter(
+        (k) => !visibleKeys.has(proxyHealthKey(k.providerId, k.uuid))
+      );
+      cur.assignFeedback = "";
       render();
     });
     document.querySelector("#pool-select-unassigned-btn")?.addEventListener("click", () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool") return;
       const defaultNode = cur.batchNodeDraft || getCurrentDraftNodeIds()[0] || "";
-      cur.selectedAccounts = state.accounts
+      const visibleAccs = getFilteredPoolAccounts();
+      const visibleKeys = new Set(visibleAccs.map((a) => proxyHealthKey(a.providerId, a.uuid)));
+      const keptOther = cur.selectedAccounts.filter(
+        (k) => !visibleKeys.has(proxyHealthKey(k.providerId, k.uuid))
+      );
+      const unassigned = visibleAccs
         .filter((a) => !a.proxyPoolId && !a.proxyUrl)
         .map((a) => {
           const k = proxyHealthKey(a.providerId, a.uuid);
@@ -31840,12 +32025,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }
           return { providerId: a.providerId, uuid: a.uuid };
         });
+      cur.selectedAccounts = [...keptOther, ...unassigned];
+      cur.assignFeedback = "";
       render();
     });
     document.querySelector("#pool-clear-select-btn")?.addEventListener("click", () => {
       if (modal.kind !== "proxy-pool") return;
       modal.selectedAccounts = [];
       modal.autoAssignWarn = false;
+      modal.assignFeedback = "";
       render();
     });
 
@@ -31861,10 +32049,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ? modal.batchNodeDraft
           : nodeIds[0] ?? "";
       if (!targetNode) return;
-      for (const k of modal.selectedAccounts) {
+      const targetAccounts = getVisibleSelectedPoolAccounts();
+      for (const k of targetAccounts) {
         modal.accountNodeDraft[proxyHealthKey(k.providerId, k.uuid)] = targetNode;
       }
       modal.autoAssignWarn = false;
+      modal.assignFeedback = "";
       render();
     });
     document.querySelector("#pool-auto-assign-btn")?.addEventListener("click", () => {
@@ -31872,10 +32062,100 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (cur.kind !== "proxy-pool") return;
       const nodeIds = getCurrentDraftNodeIds();
       if (nodeIds.length === 0) return;
-      cur.selectedAccounts.forEach((k, idx) => {
+      const targetAccounts = getVisibleSelectedPoolAccounts();
+      targetAccounts.forEach((k, idx) => {
         cur.accountNodeDraft[proxyHealthKey(k.providerId, k.uuid)] = nodeIds[idx % nodeIds.length];
       });
       cur.autoAssignWarn = true;
+      cur.assignFeedback = "";
+      render();
+    });
+
+    document.querySelector("#pool-toggle-multi-assign-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-pool") return;
+      modal.assignPanelOpen = !modal.assignPanelOpen;
+      if (modal.assignPanelOpen && modal.assignNodeIds === undefined) {
+        modal.assignNodeIds = getCurrentDraftNodeIds();
+      }
+      render();
+    });
+    document.querySelector<HTMLInputElement>("#pool-assign-node-filter")?.addEventListener("input", (ev) => {
+      if (modal.kind !== "proxy-pool") return;
+      const input = ev.currentTarget as HTMLInputElement;
+      const caret = input.selectionStart ?? input.value.length;
+      modal.assignNodeFilter = input.value;
+      render();
+      const nextInput = document.querySelector<HTMLInputElement>("#pool-assign-node-filter");
+      if (nextInput) {
+        nextInput.focus();
+        nextInput.setSelectionRange(caret, caret);
+      }
+    });
+    document.querySelector("#pool-assign-nodes-select-all-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-pool") return;
+      const allValid = new Set(getCurrentDraftNodeIds());
+      const curSet = new Set(
+        (modal.assignNodeIds ?? Array.from(allValid)).filter((id) => allValid.has(id))
+      );
+      for (const id of getFilteredAssignNodeIds()) {
+        curSet.add(id);
+      }
+      modal.assignNodeIds = Array.from(curSet);
+      render();
+    });
+    document.querySelector("#pool-assign-nodes-clear-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-pool") return;
+      const allValid = new Set(getCurrentDraftNodeIds());
+      const curSet = new Set(
+        (modal.assignNodeIds ?? Array.from(allValid)).filter((id) => allValid.has(id))
+      );
+      const visibleIds = new Set(getFilteredAssignNodeIds());
+      for (const id of visibleIds) {
+        curSet.delete(id);
+      }
+      modal.assignNodeIds = Array.from(curSet);
+      render();
+    });
+    document.querySelectorAll<HTMLInputElement>("[data-pool-assign-node-id]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (modal.kind !== "proxy-pool") return;
+        const nid = cb.dataset.poolAssignNodeId ?? "";
+        if (!nid) return;
+        const allValid = new Set(getCurrentDraftNodeIds());
+        const curSet = new Set(
+          (modal.assignNodeIds ?? Array.from(allValid)).filter((id) => allValid.has(id))
+        );
+        if (cb.checked) {
+          curSet.add(nid);
+        } else {
+          curSet.delete(nid);
+        }
+        modal.assignNodeIds = Array.from(curSet);
+        render();
+      });
+    });
+    document.querySelector("#pool-multi-apply-balanced-btn")?.addEventListener("click", () => {
+      const cur = modal;
+      if (cur.kind !== "proxy-pool") return;
+      const allValid = getCurrentDraftNodeIds();
+      const validSet = new Set(allValid);
+      const chosenNodes = (cur.assignNodeIds ?? allValid).filter((id) => validSet.has(id));
+      const targetAccounts = getVisibleSelectedPoolAccounts();
+      if (chosenNodes.length === 0 || targetAccounts.length === 0) return;
+      targetAccounts.forEach((k, idx) => {
+        cur.accountNodeDraft[proxyHealthKey(k.providerId, k.uuid)] =
+          chosenNodes[idx % chosenNodes.length];
+      });
+      const minPer = Math.floor(targetAccounts.length / chosenNodes.length);
+      const maxPer = Math.ceil(targetAccounts.length / chosenNodes.length);
+      const perLabel = minPer === maxPer ? `${minPer}` : `${minPer}~${maxPer}`;
+      cur.autoAssignWarn = false;
+      cur.assignFeedback = t(
+        "已将 {0} 个所选代理平均分配给 {1} 个已选账号（每节点 {2} 个），请点击「保存并应用」生效。",
+        chosenNodes.length,
+        targetAccounts.length,
+        perLabel
+      );
       render();
     });
 

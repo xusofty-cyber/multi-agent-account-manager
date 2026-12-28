@@ -184,6 +184,7 @@ pub fn select_muse_pool_candidates(
 
   let mut primary: Vec<AccountRecord> = Vec::new();
   let mut fallback: Vec<AccountRecord> = Vec::new();
+  let mut high_quota_fallback: Vec<AccountRecord> = Vec::new();
 
   for acc in accounts {
     if !acc.provider_id.is_muse() || acc.auth_state != AuthState::Authenticated {
@@ -197,6 +198,10 @@ pub fn select_muse_pool_candidates(
         .video_quota_cooldown_until_ms
         .is_some_and(|until| until > now_ms)
     {
+      continue;
+    }
+    if for_video && acc.quota_percent.is_some_and(|q| q >= 95) {
+      high_quota_fallback.push(acc.clone());
       continue;
     }
     if let Some(ref filter) = gf {
@@ -227,7 +232,9 @@ pub fn select_muse_pool_candidates(
   };
   sort_and_rotate(&mut primary);
   sort_and_rotate(&mut fallback);
+  high_quota_fallback.sort_by_key(|a| a.quota_percent.unwrap_or(100));
   primary.extend(fallback);
+  primary.extend(high_quota_fallback);
   primary
 }
 
@@ -258,6 +265,15 @@ fn sanitize_edge_tts_voice(raw: &str) -> String {
 
 fn ps_single_quote(s: &str) -> String {
   format!("'{}'", s.replace('\'', "''"))
+}
+
+fn is_muse_auth_error_text(err: &str) -> bool {
+  let low = err.to_ascii_lowercase();
+  low.contains("auth")
+    || err.contains("失效")
+    || err.contains("过期")
+    || err.contains("登录授权")
+    || err.contains("重新登录")
 }
 
 /// Dispatch a prompt (with optional attachment) to the Muse account pool with automatic failover.
@@ -294,16 +310,37 @@ pub async fn dispatch_muse_pool_task(
     return Err("没有可用的已登录 Muse 账号（或全部处于视频限额冷却中）".to_string());
   }
 
-  let max_attempts = candidates.len().min(3);
+  const MAX_REAL_ATTEMPTS: usize = 3;
+  const MAX_AUTH_SKIPS: usize = 12;
+  let mut real_attempts = 0usize;
+  let mut auth_skips = 0usize;
   let mut last_err = String::new();
 
-  for acc in candidates.into_iter().take(max_attempts) {
+  for acc in candidates {
+    if real_attempts >= MAX_REAL_ATTEMPTS {
+      break;
+    }
     let started = Instant::now();
     // Serialize snap_before -> send_direct_message -> msg_id per account UUID so concurrent
     // pool workers sharing an account never race on prev_ids and swap replies.
     let send_lock = account_dispatch_lock(&acc.uuid);
     let _send_guard = send_lock.lock().await;
     let snap_before = mgr.get_snapshot().await;
+    let live_auth_ok = snap_before.accounts.iter().any(|a| {
+      a.provider_id.is_muse()
+        && a.uuid == acc.uuid
+        && a.auth_state == AuthState::Authenticated
+    });
+    if !live_auth_ok {
+      drop(_send_guard);
+      last_err = format!("{} 登录态已失效，已跳过并触发自动重登", acc.alias);
+      mgr.maybe_spawn_muse_auto_relogin(app.clone(), acc.uuid.clone());
+      auth_skips += 1;
+      if auth_skips >= MAX_AUTH_SKIPS {
+        break;
+      }
+      continue;
+    }
     let prev_ids: HashSet<String> = snap_before
       .cue_direct_chats
       .iter()
@@ -336,13 +373,21 @@ pub async fn dispatch_muse_pool_task(
       Err(err) => {
         drop(_send_guard);
         last_err = format!("{} 发送失败: {err}", acc.alias);
-        if err.to_ascii_lowercase().contains("auth") || err.contains("失效") {
+        let is_auth_err = is_muse_auth_error_text(&err);
+        if is_auth_err {
           mgr.maybe_spawn_muse_auto_relogin(app.clone(), acc.uuid.clone());
+          auth_skips += 1;
+          if auth_skips >= MAX_AUTH_SKIPS {
+            break;
+          }
+        } else {
+          real_attempts += 1;
         }
         continue;
       }
     };
     drop(_send_guard);
+    real_attempts += 1;
 
     let Some(assistant_msg_id) = msg_id else {
       last_err = format!("{} 未找到回复消息记录", acc.alias);
@@ -3046,5 +3091,13 @@ mod hardening_tests {
       Some("muse1mtwmhjz-e97d4290.webp"),
       ""
     )));
+  }
+
+  #[test]
+  fn muse_auth_error_text_matches_login_authorization_prompt() {
+    assert!(is_muse_auth_error_text("请先完成该 Muse 账号的登录授权"));
+    assert!(is_muse_auth_error_text("Muse 登录已过期"));
+    assert!(is_muse_auth_error_text("auth required"));
+    assert!(!is_muse_auth_error_text("生成超时 (240s)"));
   }
 }
