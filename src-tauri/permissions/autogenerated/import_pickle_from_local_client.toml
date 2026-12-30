@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-pickle-from-local-client"
+description = "Enables the import_pickle_from_local_client command without any pre-configured scope."
+commands.allow = ["import_pickle_from_local_client"]
+
+[[permission]]
+identifier = "deny-import-pickle-from-local-client"
+description = "Denies the import_pickle_from_local_client command without any pre-configured scope."
+commands.deny = ["import_pickle_from_local_client"]

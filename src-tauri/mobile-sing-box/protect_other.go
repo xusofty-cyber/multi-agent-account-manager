@@ -19,3 +19,8 @@ func DiehaoSingBoxEnsureProtectServer(socketPath *C.char, errorBuffer *C.char, e
 	_ = errorCapacity
 	return 0
 }
+
+//export DiehaoSingBoxProbeProtect
+func DiehaoSingBoxProbeProtect(_ *C.char) C.int {
+	return 0
+}

@@ -31,6 +31,10 @@ impl ProviderId {
     Self("gemini".to_string())
   }
 
+  pub fn pickle() -> Self {
+    Self("pickle".to_string())
+  }
+
   pub fn api() -> Self {
     Self("api".to_string())
   }
@@ -67,6 +71,10 @@ impl ProviderId {
     self.0 == "gemini"
   }
 
+  pub fn is_pickle(&self) -> bool {
+    self.0 == "pickle"
+  }
+
   pub fn is_api(&self) -> bool {
     self.0 == "api"
   }
@@ -83,7 +91,7 @@ impl ProviderId {
   pub fn is_builtin(&self) -> bool {
     matches!(
       self.as_str(),
-      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok"
+      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "pickle" | "instinct" | "grok"
     )
   }
 
@@ -383,6 +391,30 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "googleusercontent.com".to_string(),
         "lh3.googleusercontent.com".to_string(),
         "content-push.googleapis.com".to_string(),
+      ],
+    },
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::pickle(),
+        name: "Pickle".to_string(),
+        short_name: "Pickle".to_string(),
+        enabled: true,
+        status_text: "原生协议".to_string(),
+        entry_url: "https://pickle.com".to_string(),
+        homepage_url: "https://pickle.com".to_string(),
+        callback_origins: vec![
+          "https://pickle.com".to_string(),
+          "https://character-api-prod.picklemem.com".to_string(),
+        ],
+        verified_methods: vec!["token".to_string()],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "pickle.com".to_string(),
+        "picklemem.com".to_string(),
+        "api.stytch.com".to_string(),
+        "kauth.kakao.com".to_string(),
+        "access.line.me".to_string(),
       ],
     },
   ]

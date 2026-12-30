@@ -902,13 +902,59 @@ pub enum SnapshotPullOutcome {
   Downloaded { payload: String, revision: u64 },
 }
 
+pub fn sanitize_sync_error_message(raw: &str) -> String {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return String::new();
+  }
+  let mut out = trimmed.to_string();
+  while let Some(idx) = out.to_ascii_lowercase().find("error sending request for url (") {
+    let end_rel = out[idx..].find(')').map(|p| p + 1).unwrap_or(out.len() - idx);
+    out.replace_range(idx..idx + end_rel, "请求对象存储失败（网络不可达或超时）");
+  }
+  let mut cursor = 0usize;
+  while let Some(rel) = out[cursor..]
+    .find("https://")
+    .or_else(|| out[cursor..].find("http://"))
+  {
+    let start = cursor + rel;
+    let end = out[start..]
+      .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\''))
+      .map(|p| start + p)
+      .unwrap_or(out.len());
+    let snippet = &out[start..end];
+    if snippet.contains("X-Amz-")
+      || snippet.contains("r2.cloudflarestorage.com")
+      || snippet.contains("?X-Amz")
+    {
+      const MASK: &str = "[对象存储]";
+      out.replace_range(start..end, MASK);
+      cursor = start + MASK.len();
+    } else {
+      cursor = end;
+    }
+  }
+  out
+}
+
+fn describe_r2_transport_error(action: &str, err: reqwest::Error) -> String {
+  if err.is_timeout() {
+    format!("{action}超时")
+  } else if err.is_connect() {
+    format!("{action}失败（无法连接对象存储）")
+  } else {
+    let detail = sanitize_sync_error_message(&err.without_url().to_string());
+    format!("{action}失败（{detail}）")
+  }
+}
+
 fn presign_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
   crate::platform::new_reqwest_client_builder()
     .user_agent("MultiAgentAccountManager/0.5")
-    .connect_timeout(std::time::Duration::from_secs(15))
+    .connect_timeout(std::time::Duration::from_secs(8))
     .timeout(std::time::Duration::from_secs(timeout_secs))
     .build()
-    .map_err(|e| format!("初始化对象存储客户端失败: {e}"))
+    .map_err(|e| format!("初始化对象存储客户端失败: {}", sanitize_sync_error_message(&e.to_string())))
 }
 
 async fn r2_presigned_put(upload_url: &str, bytes: &[u8]) -> Result<(), String> {
@@ -923,7 +969,7 @@ async fn r2_presigned_put(upload_url: &str, bytes: &[u8]) -> Result<(), String> 
     .body(bytes.to_vec())
     .send()
     .await
-    .map_err(|e| format!("直传对象存储失败: {e}"))?;
+    .map_err(|e| describe_r2_transport_error("直传对象存储", e))?;
   let status = resp.status();
   if !status.is_success() {
     return Err(format!("直传对象存储失败（HTTP {}）", status.as_u16()));
@@ -941,7 +987,7 @@ async fn r2_presigned_get(download_url: &str, max_bytes: usize) -> Result<Vec<u8
     .get(clean)
     .send()
     .await
-    .map_err(|e| format!("直连下载对象存储失败: {e}"))?;
+    .map_err(|e| describe_r2_transport_error("直连下载对象存储", e))?;
   let status = resp.status();
   if !status.is_success() {
     return Err(format!("直连下载对象存储失败（HTTP {}）", status.as_u16()));
@@ -953,7 +999,7 @@ async fn r2_presigned_get(download_url: &str, max_bytes: usize) -> Result<Vec<u8
   while let Some(chunk) = resp
     .chunk()
     .await
-    .map_err(|e| format!("读取对象存储数据失败: {e}"))?
+    .map_err(|e| describe_r2_transport_error("读取对象存储数据", e))?
   {
     if buf.len().saturating_add(chunk.len()) > max_bytes {
       return Err("云端对象体积超出限制".to_string());
@@ -996,6 +1042,12 @@ pub async fn push_snapshot_with_revision(
       if p_status == 409 {
         return Err("云端快照已被其他设备更新，请先拉取一次再上传".to_string());
       }
+      if matches!(p_status, 403 | 413 | 426 | 429) {
+        return Err(parse_error_message(
+          &p_body,
+          format!("上传云端快照被拒绝（HTTP {p_status}）"),
+        ));
+      }
       if (200..300).contains(&p_status) {
         if let Ok(val) = serde_json::from_str::<Value>(&p_body) {
           let direct = val
@@ -1013,36 +1065,45 @@ pub async fn push_snapshot_with_revision(
             .unwrap_or("")
             .trim();
           if direct && !upload_url.is_empty() && !object_key.is_empty() {
-            r2_presigned_put(upload_url, payload_bytes).await?;
-            let commit_headers = bearer_headers(token, true)?;
-            let commit_url = format!("{clean_base}/v1/snapshot/commit");
-            let mut commit_body = json!({ "objectKey": object_key });
-            if let Some(rev) = expected_revision {
-              commit_body["expectedRevision"] = json!(rev);
+            match r2_presigned_put(upload_url, payload_bytes).await {
+              Ok(()) => {
+                let commit_headers = bearer_headers(token, true)?;
+                let commit_url = format!("{clean_base}/v1/snapshot/commit");
+                let mut commit_body = json!({ "objectKey": object_key });
+                if let Some(rev) = expected_revision {
+                  commit_body["expectedRevision"] = json!(rev);
+                }
+                let (c_status, c_body) = cloud_http_request(
+                  app,
+                  "POST",
+                  &commit_url,
+                  commit_headers,
+                  Some(commit_body.to_string()),
+                  false,
+                )
+                .await?;
+                if c_status == 401 {
+                  return Err("自建同步登录已失效，请重新登录".to_string());
+                }
+                if c_status == 409 {
+                  return Err("云端快照已被其他设备更新，请先拉取一次再上传".to_string());
+                }
+                if !(200..300).contains(&c_status) {
+                  return Err(parse_error_message(
+                    &c_body,
+                    format!("提交云端快照失败（HTTP {c_status}）"),
+                  ));
+                }
+                let rev = serde_json::from_str::<Value>(&c_body)
+                  .ok()
+                  .and_then(|v| v.get("revision").and_then(|r| r.as_u64()))
+                  .unwrap_or(0);
+                return Ok((clean_base, rev));
+              }
+              Err(err) => {
+                eprintln!("[self_hosted_sync] presigned snapshot PUT failed, falling back to server proxy: {err}");
+              }
             }
-            let (c_status, c_body) = cloud_http_request(
-              app,
-              "POST",
-              &commit_url,
-              commit_headers,
-              Some(commit_body.to_string()),
-              false,
-            )
-            .await?;
-            if c_status == 409 {
-              return Err("云端快照已被其他设备更新，请先拉取一次再上传".to_string());
-            }
-            if !(200..300).contains(&c_status) {
-              return Err(parse_error_message(
-                &c_body,
-                format!("提交云端快照失败（HTTP {c_status}）"),
-              ));
-            }
-            let rev = serde_json::from_str::<Value>(&c_body)
-              .ok()
-              .and_then(|v| v.get("revision").and_then(|r| r.as_u64()))
-              .unwrap_or(0);
-            return Ok((clean_base, rev));
           }
         }
       }
@@ -1130,14 +1191,49 @@ pub async fn pull_snapshot_with_revision(
   if !parsed.exists {
     return Err("自建同步服务尚无云端快照".to_string());
   }
-  let trimmed = if !parsed.download_url.trim().is_empty() {
-    let bytes = r2_presigned_get(&parsed.download_url, MAX_SYNC_BODY_BYTES).await?;
-    String::from_utf8(bytes)
-      .map_err(|_| "解析 R2 快照密文失败".to_string())?
-      .trim()
-      .to_string()
+  let (final_rev, trimmed) = if !parsed.download_url.trim().is_empty() {
+    match r2_presigned_get(&parsed.download_url, MAX_SYNC_BODY_BYTES).await {
+      Ok(bytes) => (
+        parsed.revision,
+        String::from_utf8(bytes)
+          .map_err(|_| "解析 R2 快照密文失败".to_string())?
+          .trim()
+          .to_string(),
+      ),
+      Err(err) => {
+        eprintln!("[self_hosted_sync] presigned snapshot GET failed, falling back to server proxy: {err}");
+        let mut fb_headers = bearer_headers(token, false)?;
+        if let Some(rev) = known_revision.filter(|&r| r > 0) {
+          fb_headers.insert("If-None-Match".to_string(), format!("\"rev-{rev}\""));
+        }
+        let fb_url = format!("{clean_base}/v1/snapshot");
+        let (fb_status, fb_body) =
+          cloud_http_request(app, "GET", &fb_url, fb_headers, None, false).await?;
+        if fb_status == 304 {
+          return Ok(SnapshotPullOutcome::NotModified);
+        }
+        if fb_status == 401 {
+          return Err("自建同步登录已失效，请重新登录".to_string());
+        }
+        if fb_status == 403 {
+          return Err(parse_error_message(&fb_body, "拉取快照未获授权（HTTP 403）".to_string()));
+        }
+        if !(200..300).contains(&fb_status) {
+          return Err(parse_error_message(
+            &fb_body,
+            format!("从自建服务拉取快照失败（HTTP {fb_status}）"),
+          ));
+        }
+        let fb_parsed: SnapResp =
+          serde_json::from_str(&fb_body).map_err(|_| "解析自建服务快照失败".to_string())?;
+        if !fb_parsed.exists {
+          return Err("自建同步服务尚无云端快照".to_string());
+        }
+        (fb_parsed.revision, fb_parsed.payload.trim().to_string())
+      }
+    }
   } else {
-    parsed.payload.trim().to_string()
+    (parsed.revision, parsed.payload.trim().to_string())
   };
   if trimmed.is_empty() {
     return Err("自建同步服务尚无云端快照".to_string());
@@ -1147,7 +1243,7 @@ pub async fn pull_snapshot_with_revision(
   }
   Ok(SnapshotPullOutcome::Downloaded {
     payload: trimmed,
-    revision: parsed.revision,
+    revision: final_rev,
   })
 }
 
@@ -1285,6 +1381,12 @@ pub async fn upload_encrypted_blob(
       if p_status == 401 {
         return Err("自建同步登录已失效，请重新登录".to_string());
       }
+      if matches!(p_status, 403 | 413 | 426 | 429) {
+        return Err(parse_error_message(
+          &p_body,
+          format!("上传加密附件被拒绝（HTTP {p_status}）"),
+        ));
+      }
       if (200..300).contains(&p_status) {
         if let Ok(val) = serde_json::from_str::<Value>(&p_body) {
           if val.get("exists").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1305,25 +1407,34 @@ pub async fn upload_encrypted_blob(
             .unwrap_or("")
             .trim();
           if direct && !upload_url.is_empty() && !object_key.is_empty() {
-            r2_presigned_put(upload_url, payload_bytes).await?;
-            let commit_headers = bearer_headers(token, true)?;
-            let commit_url = format!("{clean_base}/v1/blobs/{sha256}/commit");
-            let (c_status, c_body) = cloud_http_request(
-              app,
-              "POST",
-              &commit_url,
-              commit_headers,
-              Some(json!({ "objectKey": object_key }).to_string()),
-              false,
-            )
-            .await?;
-            if !(200..300).contains(&c_status) {
-              return Err(parse_error_message(
-                &c_body,
-                format!("提交加密附件失败（HTTP {c_status}）"),
-              ));
+            match r2_presigned_put(upload_url, payload_bytes).await {
+              Ok(()) => {
+                let commit_headers = bearer_headers(token, true)?;
+                let commit_url = format!("{clean_base}/v1/blobs/{sha256}/commit");
+                let (c_status, c_body) = cloud_http_request(
+                  app,
+                  "POST",
+                  &commit_url,
+                  commit_headers,
+                  Some(json!({ "objectKey": object_key }).to_string()),
+                  false,
+                )
+                .await?;
+                if c_status == 401 {
+                  return Err("自建同步登录已失效，请重新登录".to_string());
+                }
+                if !(200..300).contains(&c_status) {
+                  return Err(parse_error_message(
+                    &c_body,
+                    format!("提交加密附件失败（HTTP {c_status}）"),
+                  ));
+                }
+                return Ok(sha256);
+              }
+              Err(err) => {
+                eprintln!("[self_hosted_sync] presigned blob PUT failed, falling back to server proxy: {err}");
+              }
             }
-            return Ok(sha256);
           }
         }
       }
@@ -1388,8 +1499,32 @@ pub async fn download_encrypted_blob(
       .map(str::trim)
       .filter(|s| s.starts_with("https://"))
     {
-      let bytes = r2_presigned_get(dl_url, MAX_SYNC_BODY_BYTES).await?;
-      String::from_utf8(bytes).map_err(|_| "解析 R2 加密附件失败".to_string())?
+      match r2_presigned_get(dl_url, MAX_SYNC_BODY_BYTES).await {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| "解析 R2 加密附件失败".to_string())?,
+        Err(err) => {
+          eprintln!("[self_hosted_sync] presigned blob GET failed, falling back to server proxy: {err}");
+          let fb_headers = bearer_headers(token, false)?;
+          let fb_url = format!("{clean_base}/v1/blobs/{clean_hash}");
+          let (fb_status, fb_body) =
+            cloud_http_request(app, "GET", &fb_url, fb_headers, None, false).await?;
+          if fb_status == 401 {
+            return Err("自建同步登录已失效，请重新登录".to_string());
+          }
+          if fb_status == 403 {
+            return Err(parse_error_message(&fb_body, "下载加密附件未获授权（HTTP 403）".to_string()));
+          }
+          if fb_status == 404 {
+            return Err("云端暂未同步该附件（请先在原设备上传同步）".to_string());
+          }
+          if !(200..300).contains(&fb_status) {
+            return Err(parse_error_message(
+              &fb_body,
+              format!("下载加密附件失败（HTTP {fb_status}）"),
+            ));
+          }
+          fb_body
+        }
+      }
     } else {
       resp_body
     }
@@ -1992,5 +2127,15 @@ mod tests {
     assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
     assert_eq!(store.cloud_account.server_url, "https://my-self-host.example.com");
     assert_eq!(store.settings.webdav.url, "https://ldjx7.dpdns.org");
+  }
+
+  #[test]
+  fn sanitize_sync_error_message_strips_presigned_r2_url() {
+    let raw = "自动同步前检查云端失败：直连下载对象存储失败: error sending request for url (https://25f84198cfb9d7a1aae229b9f28c846d.r2.cloudflarestorage.com/diehao-sync/put-abc.enc?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=1e40%2F20261229%2Fauto%2Fs3%2Faws4_request&X-Amz-Signature=deadbeef)";
+    let clean = sanitize_sync_error_message(raw);
+    assert!(!clean.contains("r2.cloudflarestorage.com"));
+    assert!(!clean.contains("X-Amz-Signature"));
+    assert!(!clean.contains("deadbeef"));
+    assert!(clean.contains("请求对象存储失败"));
   }
 }

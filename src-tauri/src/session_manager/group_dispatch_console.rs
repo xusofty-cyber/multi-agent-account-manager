@@ -938,7 +938,10 @@ impl SessionManager {
             continue;
           }
           match m.status {
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming => {
+            GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::Reconciling => {
               running_count += 1;
             }
             GroupReplyStatus::WaitingApproval => {

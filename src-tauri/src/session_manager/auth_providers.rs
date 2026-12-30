@@ -59,6 +59,30 @@ impl SessionManager {
     }
     #[cfg(any(windows, target_os = "linux"))]
     {
+      let base_key = base_account_key(key);
+      let (in_warm_pool, profile_dir) = {
+        let locked = self.inner.lock().await;
+        (
+          locked.warm_pool.contains_key(key) || locked.warm_pool.contains_key(&base_key),
+          locked.app_data_dir.join("profiles").join(&key.uuid),
+        )
+      };
+      if !in_warm_pool {
+        if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
+          let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &hosts);
+          if !hdr.trim().is_empty() {
+            return Ok(hdr);
+          }
+        }
+      }
+      let now = now_ms();
+      if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+        if let Some((cached, ts)) = cache.get(&base_key) {
+          if now.saturating_sub(*ts) < 900_000 && !cached.trim().is_empty() {
+            return Ok(cached.clone());
+          }
+        }
+      }
       let specs = self
         .read_windows_cookie_specs_for_hosts(app, key, hosts)
         .await?;
@@ -362,15 +386,7 @@ impl SessionManager {
       let now = std::time::Instant::now();
       state.nonces.retain(|_, p| p.expires_at > now);
       if let Some(ref n) = nonce {
-        if let Some(p) = state.nonces.remove(n.as_str()) {
-          (Some(p), Some(n.clone()))
-        } else if state.nonces.len() == 1 {
-          let only_key = state.nonces.keys().next().cloned();
-          let p = only_key.and_then(|k| state.nonces.remove(&k));
-          (p, None)
-        } else {
-          (None, None)
-        }
+        (state.nonces.remove(n.as_str()), Some(n.clone()))
       } else if state.nonces.len() == 1 {
         let only_key = state.nonces.keys().next().cloned();
         let p = only_key.and_then(|k| state.nonces.remove(&k));
@@ -380,24 +396,9 @@ impl SessionManager {
       }
     };
 
-    let fallback_uuid = if pending.is_none() {
+    let fallback_uuid = if pending.is_none() && nonce.is_none() {
       let locked = self.inner.lock().await;
-      if let Some(w) = locked.cue_browser_waiting_uuid.clone() {
-        Some(w)
-      } else {
-        let pending_cues: Vec<String> = locked
-          .store
-          .accounts
-          .iter()
-          .filter(|a| a.provider_id.is_cue() && a.auth_state != AuthState::Authenticated)
-          .map(|a| a.uuid.clone())
-          .collect();
-        if pending_cues.len() == 1 {
-          pending_cues.into_iter().next()
-        } else {
-          None
-        }
-      }
+      locked.cue_browser_waiting_uuid.clone()
     } else {
       None
     };
@@ -3686,6 +3687,829 @@ impl SessionManager {
       if locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.gemini_browser_waiting_uuid = None;
       }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn import_pickle_session_tokens(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    raw_input: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::pickle(),
+      uuid: uuid.clone(),
+    };
+    let (profile_dir, proxy_url) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or_else(|| "未找到目标 Pickle 账号".to_string())?;
+      (
+        crate::platform::resolve_profiles_dir(&locked.app_data_dir).join(&key.uuid),
+        Self::resolve_account_effective_proxy(&locked.store, acc)?,
+      )
+    };
+
+    let pending_verifier = {
+      let mut guard = self.pickle_oauth_pending.lock().unwrap();
+      guard.remove(&uuid)
+    };
+    let outcome = crate::protocol_pickle::parse_and_import_credentials_with_verifier(
+      &profile_dir,
+      proxy_url.as_ref(),
+      raw_input,
+      pending_verifier.as_deref(),
+    )
+    .await?;
+    let session = match outcome {
+      crate::protocol_pickle::PickleLoginOutcome::Authenticated(s) => s,
+      crate::protocol_pickle::PickleLoginOutcome::SecondFactorRequired(challenge) => {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.pickle_second_factor_pending = Some(PickleSecondFactorPending {
+            uuid: uuid.clone(),
+            challenge,
+          });
+          locked.notice = Some("Google 授权成功，请完成 Pickle 两步验证（2FA）".to_string());
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
+    };
+
+    let resolved_id = if !session.email.trim().is_empty() {
+      Some(session.email.clone())
+    } else if !session.display_name.trim().is_empty() {
+      Some(session.display_name.clone())
+    } else if !session.user_id.trim().is_empty() {
+      Some(session.user_id.clone())
+    } else {
+      None
+    };
+
+    let _ = self
+      .apply_detected_metadata(
+        app,
+        key.clone(),
+        0,
+        resolved_id,
+        if session.display_name.trim().is_empty() {
+          None
+        } else {
+          Some(session.display_name.clone())
+        },
+        None,
+        None,
+        None,
+        None,
+      )
+      .await;
+
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        acc.auth_state = AuthState::Authenticated;
+        acc.auth_updated_at_ms = now_ms();
+        acc.lightweight_chat = true;
+      }
+      locked.account_page_errors.remove(&key);
+      if locked.pickle_second_factor_pending.as_ref().is_some_and(|p| p.uuid == key.uuid) {
+        locked.pickle_second_factor_pending = None;
+      }
+      locked.notice = Some("Pickle 会话凭据导入成功".to_string());
+      let _ = locked.persist_metadata();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn refresh_pickle_account_status(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::pickle(),
+      uuid: uuid.clone(),
+    };
+    self.refresh_lightweight_account_status(app, key, true).await
+  }
+
+  pub async fn logout_pickle_account(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::pickle(),
+      uuid: uuid.clone(),
+    };
+    let profile_dir = {
+      let locked = self.inner.lock().await;
+      crate::platform::resolve_profiles_dir(&locked.app_data_dir).join(&key.uuid)
+    };
+    crate::protocol_pickle::clear_session(&profile_dir);
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        acc.auth_state = AuthState::LoggedOut;
+        acc.auth_updated_at_ms = now_ms();
+      }
+      locked.notice = Some("已退出 Pickle 账号".to_string());
+      let _ = locked.persist_metadata();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn start_pickle_google_login(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    mode: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    self.start_pickle_oauth_login(app, raw_uuid, "google", mode).await
+  }
+
+  pub async fn start_pickle_oauth_login(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    raw_provider: &str,
+    mode: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let oauth_provider = if raw_provider.trim().eq_ignore_ascii_case("apple") {
+      "apple"
+    } else {
+      "google"
+    };
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::pickle(),
+      uuid: uuid.clone(),
+    };
+    let (proxy_url, profile_dir) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_pickle() && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的 Pickle 账号".to_string())?;
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      let profile_dir = crate::platform::resolve_profiles_dir(&locked.app_data_dir).join(&uuid);
+      (proxy_url, profile_dir)
+    };
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let (code_verifier, code_challenge) = crate::protocol_dot::generate_pkce_pair();
+    let auth_url = crate::protocol_pickle::build_oauth_start_url(oauth_provider, &code_challenge);
+    {
+      let mut guard = self.pickle_oauth_pending.lock().unwrap();
+      guard.insert(uuid.clone(), code_verifier.clone());
+    }
+
+    let use_external = mode
+      .as_deref()
+      .is_some_and(|m| m.eq_ignore_ascii_case("external"));
+
+    #[cfg(not(desktop))]
+    let use_external = true;
+
+    if use_external {
+      let open_url = auth_url.clone();
+      tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
+        .await
+        .map_err(|e| format!("启动浏览器任务失败: {e}"))??;
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some(format!(
+          "已在外部浏览器打开 Pickle {} 登录，完成授权后请复制回调链接（pickle-desktop://...）粘贴导入",
+          if oauth_provider == "apple" { "Apple" } else { "Google" }
+        ));
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
+    }
+
+    #[cfg(desktop)]
+    {
+      let label = format!("pickle-{oauth_provider}-login-{}", uuid);
+      if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.close();
+      }
+      let parsed_auth_url =
+        Url::parse(&auth_url).map_err(|e| format!("构造 Google 登录 URL 失败: {e}"))?;
+      let parsed_uuid = uuid::Uuid::parse_str(&uuid)
+        .map_err(|e| format!("账号 UUID 格式错误: {e}"))?;
+
+      let mgr_cb = Arc::clone(self);
+      let app_cb = app.clone();
+      let uuid_cb = uuid.clone();
+      let key_cb = key.clone();
+      let label_cb = label.clone();
+      let profile_cb = profile_dir.clone();
+      let proxy_cb = proxy_url.clone();
+      let verifier_cb = code_verifier.clone();
+      let handled_cb = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+      let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        &label,
+        tauri::WebviewUrl::External(parsed_auth_url),
+      )
+      .title("Pickle · Google 账号登录")
+      .inner_size(480.0, 680.0)
+      .resizable(true)
+      .center()
+      .disable_drag_drop_handler()
+      .on_navigation(move |nav_url| {
+        if nav_url.scheme() == "pickle-desktop" {
+          if !handled_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let callback_str = nav_url.to_string();
+            let mgr_task = Arc::clone(&mgr_cb);
+            let app_task = app_cb.clone();
+            let uuid_task = uuid_cb.clone();
+            let key_task = key_cb.clone();
+            let label_task = label_cb.clone();
+            let profile_task = profile_cb.clone();
+            let proxy_task = proxy_cb.clone();
+            let verifier_task = verifier_cb.clone();
+            tauri::async_runtime::spawn(async move {
+              if let Some(win) = app_task.get_webview_window(&label_task) {
+                let _ = win.close();
+              }
+              {
+                let mut guard = mgr_task.pickle_oauth_pending.lock().unwrap();
+                guard.remove(&uuid_task);
+              }
+              match crate::protocol_pickle::exchange_google_oauth_callback_outcome(
+                &profile_task,
+                proxy_task.as_ref(),
+                &callback_str,
+                &verifier_task,
+              )
+              .await
+              {
+                Ok(crate::protocol_pickle::PickleLoginOutcome::Authenticated(session)) => {
+                  let resolved_id = if !session.email.trim().is_empty() {
+                    Some(session.email.clone())
+                  } else if !session.display_name.trim().is_empty() {
+                    Some(session.display_name.clone())
+                  } else if !session.user_id.trim().is_empty() {
+                    Some(session.user_id.clone())
+                  } else {
+                    None
+                  };
+                  let _ = mgr_task
+                    .apply_detected_metadata(
+                      &app_task,
+                      key_task.clone(),
+                      0,
+                      resolved_id,
+                      if session.display_name.trim().is_empty() {
+                        None
+                      } else {
+                        Some(session.display_name.clone())
+                      },
+                      None,
+                      None,
+                      None,
+                      None,
+                    )
+                    .await;
+                  let snap_ok = {
+                    let mut locked = mgr_task.inner.lock().await;
+                    if let Some(acc) = locked
+                      .store
+                      .accounts
+                      .iter_mut()
+                      .find(|a| a.provider_id == key_task.provider_id && a.uuid == key_task.uuid)
+                    {
+                      acc.auth_state = AuthState::Authenticated;
+                      acc.auth_updated_at_ms = now_ms();
+                      acc.lightweight_chat = true;
+                    }
+                    locked.account_page_errors.remove(&key_task);
+                    if locked.pickle_second_factor_pending.as_ref().is_some_and(|p| p.uuid == uuid_task) {
+                      locked.pickle_second_factor_pending = None;
+                    }
+                    locked.notice = Some("Pickle Google 账号登录成功".to_string());
+                    let _ = locked.persist_metadata();
+                    SessionManager::snapshot_from_locked(&locked)
+                  };
+                  mgr_task.emit_snapshot(&app_task, &snap_ok);
+                }
+                Ok(crate::protocol_pickle::PickleLoginOutcome::SecondFactorRequired(challenge)) => {
+                  let snap_2fa = {
+                    let mut locked = mgr_task.inner.lock().await;
+                    locked.pickle_second_factor_pending = Some(PickleSecondFactorPending {
+                      uuid: uuid_task.clone(),
+                      challenge,
+                    });
+                    locked.notice = Some("Google 授权成功，请完成 Pickle 两步验证（2FA）".to_string());
+                    SessionManager::snapshot_from_locked(&locked)
+                  };
+                  mgr_task.emit_snapshot(&app_task, &snap_2fa);
+                }
+                Err(err) => {
+                  let snap_err = {
+                    let mut locked = mgr_task.inner.lock().await;
+                    locked.notice = Some(format!("Pickle Google 登录失败: {err}"));
+                    SessionManager::snapshot_from_locked(&locked)
+                  };
+                  mgr_task.emit_snapshot(&app_task, &snap_err);
+                }
+              }
+            });
+          }
+          return false;
+        }
+        matches!(nav_url.scheme(), "https" | "http" | "about")
+      });
+
+      #[cfg(target_os = "macos")]
+      {
+        let _ = &profile_dir;
+        builder = if platform::macos_supports_persistent_data_stores() {
+          builder.data_store_identifier(*parsed_uuid.as_bytes())
+        } else {
+          builder.incognito(true)
+        }
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+      }
+
+      #[cfg(not(target_os = "macos"))]
+      {
+        let _ = &parsed_uuid;
+        builder = builder.data_directory(profile_dir.clone());
+      }
+
+      #[cfg(target_os = "linux")]
+      if let Some(ref upstream) = proxy_url {
+        if let Ok(effective) = crate::proxy_bridge::resolve_local_http_proxy(upstream) {
+          builder = builder.proxy_url(effective);
+        }
+      }
+
+      #[cfg(windows)]
+      {
+        if let Some(ref upstream) = proxy_url {
+          let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+          builder = builder.additional_browser_args(&platform::windows_proxy_browser_args(&effective));
+        } else {
+          builder = builder.additional_browser_args(platform::WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS);
+        }
+      }
+
+      let popup = builder
+        .build()
+        .map_err(|err| format!("打开 Pickle Google 登录窗口失败: {err}"))?;
+      let _ = popup.show();
+      let _ = popup.set_focus();
+
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some("已打开 Pickle Google 隔离登录窗口，请完成账号授权".to_string());
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      Ok(snap)
+    }
+  }
+
+  pub async fn send_pickle_second_factor_sms(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let (proxy_url, challenge) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_pickle() && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的 Pickle 账号".to_string())?;
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      let pending = locked
+        .pickle_second_factor_pending
+        .as_ref()
+        .filter(|p| p.uuid == uuid)
+        .map(|p| p.challenge.clone())
+        .ok_or_else(|| "当前没有待验证的 Pickle 2FA 会话".to_string())?;
+      (proxy_url, pending)
+    };
+    let updated = crate::protocol_pickle::send_second_factor_sms(proxy_url.as_ref(), &challenge).await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.pickle_second_factor_pending = Some(PickleSecondFactorPending {
+        uuid,
+        challenge: updated,
+      });
+      locked.notice = Some("已发送 Pickle 2FA 短信验证码".to_string());
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn verify_pickle_second_factor(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    method: &str,
+    code: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::pickle(),
+      uuid: uuid.clone(),
+    };
+    let (profile_dir, proxy_url, challenge) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_pickle() && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的 Pickle 账号".to_string())?;
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      let profile_dir = crate::platform::resolve_profiles_dir(&locked.app_data_dir).join(&uuid);
+      let pending = locked
+        .pickle_second_factor_pending
+        .as_ref()
+        .filter(|p| p.uuid == uuid)
+        .map(|p| p.challenge.clone())
+        .ok_or_else(|| "当前没有待验证的 Pickle 2FA 会话".to_string())?;
+      (profile_dir, proxy_url, pending)
+    };
+    let session = crate::protocol_pickle::verify_second_factor(
+      &profile_dir,
+      proxy_url.as_ref(),
+      &challenge,
+      method,
+      code,
+    )
+    .await?;
+    let resolved_id = if !session.email.trim().is_empty() {
+      Some(session.email.clone())
+    } else if !session.display_name.trim().is_empty() {
+      Some(session.display_name.clone())
+    } else if !session.user_id.trim().is_empty() {
+      Some(session.user_id.clone())
+    } else {
+      None
+    };
+    let _ = self
+      .apply_detected_metadata(
+        app,
+        key.clone(),
+        0,
+        resolved_id,
+        if session.display_name.trim().is_empty() {
+          None
+        } else {
+          Some(session.display_name.clone())
+        },
+        None,
+        None,
+        None,
+        None,
+      )
+      .await;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        acc.auth_state = AuthState::Authenticated;
+        acc.auth_updated_at_ms = now_ms();
+        acc.lightweight_chat = true;
+      }
+      locked.account_page_errors.remove(&key);
+      if locked.pickle_second_factor_pending.as_ref().is_some_and(|p| p.uuid == uuid) {
+        locked.pickle_second_factor_pending = None;
+      }
+      locked.notice = Some("Pickle 2FA 验证成功，已登录".to_string());
+      let _ = locked.persist_metadata();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn cancel_pickle_second_factor(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if locked.pickle_second_factor_pending.as_ref().is_some_and(|p| p.uuid == uuid) {
+        locked.pickle_second_factor_pending = None;
+      }
+      locked.notice = None;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn send_pickle_phone_code(
+    &self,
+    app: &AppHandle,
+    raw_uuid: &str,
+    phone: &str,
+    region: &str,
+  ) -> Result<String, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let proxy_url = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_pickle() && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的 Pickle 账号".to_string())?;
+      Self::resolve_account_effective_proxy(&locked.store, acc)?
+    };
+    let pending_id = crate::protocol_pickle::send_phone_login_code(
+      proxy_url.as_ref(),
+      phone,
+      region,
+    )
+    .await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some("已发送 Pickle 手机登录验证码".to_string());
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(pending_id)
+  }
+
+  pub async fn verify_pickle_phone_code(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    pending_id: &str,
+    code: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::pickle(),
+      uuid: uuid.clone(),
+    };
+    let (profile_dir, proxy_url) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_pickle() && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的 Pickle 账号".to_string())?;
+      (
+        crate::platform::resolve_profiles_dir(&locked.app_data_dir).join(&key.uuid),
+        Self::resolve_account_effective_proxy(&locked.store, acc)?,
+      )
+    };
+    let outcome = crate::protocol_pickle::verify_phone_login_code(
+      &profile_dir,
+      proxy_url.as_ref(),
+      pending_id,
+      code,
+    )
+    .await?;
+    let session = match outcome {
+      crate::protocol_pickle::PickleLoginOutcome::Authenticated(s) => s,
+      crate::protocol_pickle::PickleLoginOutcome::SecondFactorRequired(challenge) => {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.pickle_second_factor_pending = Some(PickleSecondFactorPending {
+            uuid: uuid.clone(),
+            challenge,
+          });
+          locked.notice = Some("手机号验证通过，请继续完成 Pickle 两步验证（2FA）".to_string());
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
+    };
+    let resolved_id = if !session.email.trim().is_empty() {
+      Some(session.email.clone())
+    } else if !session.display_name.trim().is_empty() {
+      Some(session.display_name.clone())
+    } else if !session.user_id.trim().is_empty() {
+      Some(session.user_id.clone())
+    } else {
+      None
+    };
+    let _ = self
+      .apply_detected_metadata(
+        app,
+        key.clone(),
+        0,
+        resolved_id,
+        if session.display_name.trim().is_empty() {
+          None
+        } else {
+          Some(session.display_name.clone())
+        },
+        None,
+        None,
+        None,
+        None,
+      )
+      .await;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        acc.auth_state = AuthState::Authenticated;
+        acc.auth_updated_at_ms = now_ms();
+        acc.lightweight_chat = true;
+      }
+      locked.account_page_errors.remove(&key);
+      locked.notice = Some("Pickle 手机号登录成功".to_string());
+      let _ = locked.persist_metadata();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn launch_local_pickle_client(
+    &self,
+    app: &AppHandle,
+    raw_uuid: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let exe_path = crate::protocol_pickle::find_local_pickle_exe().ok_or_else(|| {
+      "未找到本机 PickleWindows.exe（请确认已放置于 E:\\project\\pickle\\win10_portable\\PickleWindows.exe 或标准安装目录）".to_string()
+    })?;
+    let mut isolated_local_appdata: Option<std::path::PathBuf> = None;
+    let mut proxy_env: Option<String> = None;
+    if let Some(raw) = raw_uuid.as_deref().and_then(normalize_uuid) {
+      let locked = self.inner.lock().await;
+      let profile_dir = crate::platform::resolve_profiles_dir(&locked.app_data_dir).join(&raw);
+      let lad = crate::protocol_pickle::pickle_isolated_local_appdata_dir(&profile_dir);
+      let _ = std::fs::create_dir_all(&lad);
+      isolated_local_appdata = Some(lad);
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_pickle() && a.uuid == raw)
+      {
+        if let Ok(Some(upstream)) = Self::resolve_account_effective_proxy(&locked.store, acc) {
+          if let Ok(local_http) = crate::proxy_bridge::resolve_local_http_proxy(&upstream) {
+            proxy_env = Some(local_http.to_string());
+          }
+        }
+      }
+    }
+    let parent_dir = exe_path.parent().map(|p| p.to_path_buf());
+    let has_isolated = isolated_local_appdata.is_some();
+    tokio::task::spawn_blocking(move || {
+      let mut cmd = std::process::Command::new(&exe_path);
+      if let Some(dir) = parent_dir {
+        cmd.current_dir(dir);
+      }
+      if let Some(ref lad) = isolated_local_appdata {
+        cmd.env("LOCALAPPDATA", lad);
+      }
+      if let Some(ref p) = proxy_env {
+        cmd.env("HTTP_PROXY", p);
+        cmd.env("HTTPS_PROXY", p);
+        cmd.env("ALL_PROXY", p);
+        cmd.env("http_proxy", p);
+        cmd.env("https_proxy", p);
+        cmd.env("all_proxy", p);
+      }
+      cmd.spawn().map_err(|e| format!("启动官方 Pickle 客户端失败: {e}"))?;
+      Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("启动任务失败: {e}"))??;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(if has_isolated {
+        "已以当前账号隔离 LOCALAPPDATA 与代理启动官方 Pickle 客户端，完成登录后点击「从本机 Pickle 导入登录态」即可".to_string()
+      } else {
+        "已启动官方 Pickle 客户端，请在其中完成登录后，点击「从本机 Pickle 导入登录态」".to_string()
+      });
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn import_pickle_from_local_client(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::pickle(),
+      uuid: uuid.clone(),
+    };
+    let (profile_dir, proxy_url) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_pickle() && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的 Pickle 账号".to_string())?;
+      (
+        crate::platform::resolve_profiles_dir(&locked.app_data_dir).join(&key.uuid),
+        Self::resolve_account_effective_proxy(&locked.store, acc)?,
+      )
+    };
+    let session = crate::protocol_pickle::import_from_local_pickle_desktop(
+      &profile_dir,
+      proxy_url.as_ref(),
+    )
+    .await?;
+    let resolved_id = if !session.email.trim().is_empty() {
+      Some(session.email.clone())
+    } else if !session.display_name.trim().is_empty() {
+      Some(session.display_name.clone())
+    } else if !session.user_id.trim().is_empty() {
+      Some(session.user_id.clone())
+    } else {
+      None
+    };
+    let _ = self
+      .apply_detected_metadata(
+        app,
+        key.clone(),
+        0,
+        resolved_id,
+        if session.display_name.trim().is_empty() {
+          None
+        } else {
+          Some(session.display_name.clone())
+        },
+        None,
+        None,
+        None,
+        None,
+      )
+      .await;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        acc.auth_state = AuthState::Authenticated;
+        acc.auth_updated_at_ms = now_ms();
+        acc.lightweight_chat = true;
+      }
+      locked.account_page_errors.remove(&key);
+      if locked.pickle_second_factor_pending.as_ref().is_some_and(|p| p.uuid == uuid) {
+        locked.pickle_second_factor_pending = None;
+      }
+      locked.notice = Some("已从本机官方 Pickle 客户端导入并隔离保存当前账号会话".to_string());
+      let _ = locked.persist_metadata();
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);

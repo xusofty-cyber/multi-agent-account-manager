@@ -8,7 +8,10 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 object LegacyCookieVault {
     private const val PREFS_NAME = "maam_legacy_cookie_vault"
@@ -18,6 +21,46 @@ object LegacyCookieVault {
     private const val KEY_PROFILE_PREFIX = "profile_"
 
     private val lock = Any()
+    private val pendingOps = ArrayDeque<() -> Unit>()
+    private var opRunning = false
+    private var isSwitching = false
+    private val switchGeneration = AtomicLong(0L)
+
+    private fun enqueueOp(block: (done: () -> Unit) -> Unit) {
+        lateinit var task: () -> Unit
+        task = {
+            val finished = AtomicBoolean(false)
+            val done = {
+                if (finished.compareAndSet(false, true)) {
+                    val next = synchronized(lock) {
+                        val item = pendingOps.pollFirst()
+                        if (item == null) {
+                            opRunning = false
+                        }
+                        item
+                    }
+                    next?.invoke()
+                }
+            }
+            try {
+                block(done)
+            } catch (_: Throwable) {
+                done()
+            }
+        }
+        val shouldStart = synchronized(lock) {
+            if (opRunning) {
+                pendingOps.addLast(task)
+                false
+            } else {
+                opRunning = true
+                true
+            }
+        }
+        if (shouldStart) {
+            task()
+        }
+    }
 
     private fun prefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -42,7 +85,7 @@ object LegacyCookieVault {
             if (arr.optString(i) == clean) return@synchronized
         }
         arr.put(clean)
-        p.edit().putString(KEY_PROFILES, arr.toString()).apply()
+        p.edit().putString(KEY_PROFILES, arr.toString()).commit()
     }
 
     fun activeUuid(ctx: Context): String = synchronized(lock) {
@@ -70,7 +113,7 @@ object LegacyCookieVault {
     }
 
     private fun saveProfileMapLocked(ctx: Context, uuid: String, map: JSONObject) {
-        prefs(ctx).edit().putString("$KEY_PROFILE_PREFIX$uuid", map.toString()).apply()
+        prefs(ctx).edit().putString("$KEY_PROFILE_PREFIX$uuid", map.toString()).commit()
     }
 
     private fun loadStringListLocked(ctx: Context, key: String): LinkedHashSet<String> {
@@ -87,7 +130,7 @@ object LegacyCookieVault {
     private fun saveStringListLocked(ctx: Context, key: String, items: Collection<String>) {
         val arr = JSONArray()
         for (s in items) arr.put(s)
-        prefs(ctx).edit().putString(key, arr.toString()).apply()
+        prefs(ctx).edit().putString(key, arr.toString()).commit()
     }
 
     fun snapshotFromCookieManager(
@@ -100,6 +143,7 @@ object LegacyCookieVault {
         if (cleanUuid.isEmpty()) return
         val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         synchronized(lock) {
+            if (isSwitching) return
             if (prefs(ctx).getString(KEY_ACTIVE_UUID, "") != cleanUuid) return
             val activeUrls = loadStringListLocked(ctx, KEY_ACTIVE_URLS)
             for (u in urls) {
@@ -160,49 +204,64 @@ object LegacyCookieVault {
     ) {
         val cleanTarget = targetUuid.trim()
         ensureProfile(ctx, cleanTarget)
-        val cm = runCatching { CookieManager.getInstance() }.getOrNull()
-        if (cm == null) {
-            onReady()
-            return
-        }
-        val (sameProfile, pairs) = synchronized(lock) {
-            val prevUuid = prefs(ctx).getString(KEY_ACTIVE_UUID, "") ?: ""
-            if (prevUuid == cleanTarget) {
-                val activeUrls = loadStringListLocked(ctx, KEY_ACTIVE_URLS)
-                for (u in targetUrls) {
-                    normalizeHostUrl(u)?.let { activeUrls.add(it) }
+        val myGen = switchGeneration.incrementAndGet()
+        enqueueOp { done ->
+            if (myGen != switchGeneration.get()) {
+                done()
+                onReady()
+                return@enqueueOp
+            }
+            val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+            if (cm == null) {
+                done()
+                onReady()
+                return@enqueueOp
+            }
+            val prevUuid = synchronized(lock) { prefs(ctx).getString(KEY_ACTIVE_UUID, "") ?: "" }
+            if (prevUuid.isNotEmpty() && prevUuid != cleanTarget) {
+                snapshotFromCookieManager(ctx, prevUuid, emptyList())
+            }
+            val (sameProfile, pairs) = synchronized(lock) {
+                if (myGen != switchGeneration.get()) {
+                    return@synchronized null
                 }
-                saveStringListLocked(ctx, KEY_ACTIVE_URLS, activeUrls)
-                return@synchronized Pair(true, emptyList<Pair<String, String>>())
-            }
-            if (prevUuid.isNotEmpty()) {
-                snapshotFromCookieManager(ctx, prevUuid, targetUrls)
-            }
-            val map = loadProfileMapLocked(ctx, cleanTarget)
-            val restorePairs = ArrayList<Pair<String, String>>()
-            val keys = map.keys()
-            while (keys.hasNext()) {
-                val hostUrl = keys.next()
-                val hostObj = map.optJSONObject(hostUrl) ?: continue
-                val cKeys = hostObj.keys()
-                while (cKeys.hasNext()) {
-                    val cname = cKeys.next()
-                    val header = hostObj.optString(cname, "").trim()
-                    if (header.isNotEmpty()) {
-                        restorePairs.add(Pair(hostUrl, header))
+                val currentPrev = prefs(ctx).getString(KEY_ACTIVE_UUID, "") ?: ""
+                if (currentPrev == cleanTarget) {
+                    val activeUrls = loadStringListLocked(ctx, KEY_ACTIVE_URLS)
+                    for (u in targetUrls) {
+                        normalizeHostUrl(u)?.let { activeUrls.add(it) }
+                    }
+                    saveStringListLocked(ctx, KEY_ACTIVE_URLS, activeUrls)
+                    return@synchronized Pair(true, emptyList<Pair<String, String>>())
+                }
+                val map = loadProfileMapLocked(ctx, cleanTarget)
+                val restorePairs = ArrayList<Pair<String, String>>()
+                val keys = map.keys()
+                while (keys.hasNext()) {
+                    val hostUrl = keys.next()
+                    val hostObj = map.optJSONObject(hostUrl) ?: continue
+                    val cKeys = hostObj.keys()
+                    while (cKeys.hasNext()) {
+                        val cname = cKeys.next()
+                        val header = hostObj.optString(cname, "").trim()
+                        if (header.isNotEmpty()) {
+                            restorePairs.add(Pair(hostUrl, header))
+                        }
                     }
                 }
+                isSwitching = true
+                Pair(false, restorePairs)
+            } ?: run {
+                done()
+                onReady()
+                return@enqueueOp
             }
-            Pair(false, restorePairs)
-        }
-        if (sameProfile) {
-            cm.setAcceptCookie(true)
-            onReady()
-            return
-        }
-        cm.removeAllCookies {
-            runCatching { WebStorage.getInstance().deleteAllData() }
-            cm.setAcceptCookie(true)
+            if (sameProfile) {
+                runCatching { cm.setAcceptCookie(true) }
+                done()
+                onReady()
+                return@enqueueOp
+            }
             val nextUrls = LinkedHashSet<String>()
             for (u in targetUrls) {
                 normalizeHostUrl(u)?.let { nextUrls.add(it) }
@@ -210,25 +269,48 @@ object LegacyCookieVault {
             for ((u, _) in pairs) {
                 normalizeHostUrl(u)?.let { nextUrls.add(it) }
             }
+            val finishOnce = AtomicBoolean(false)
             val finishSwitch = {
-                synchronized(lock) {
-                    prefs(ctx).edit().putString(KEY_ACTIVE_UUID, cleanTarget).apply()
-                    saveStringListLocked(ctx, KEY_ACTIVE_URLS, nextUrls)
+                if (finishOnce.compareAndSet(false, true)) {
+                    synchronized(lock) {
+                        prefs(ctx).edit().putString(KEY_ACTIVE_UUID, cleanTarget).commit()
+                        saveStringListLocked(ctx, KEY_ACTIVE_URLS, nextUrls)
+                        isSwitching = false
+                    }
+                    runCatching { cm.flush() }
+                    done()
+                    onReady()
                 }
-                runCatching { cm.flush() }
-                onReady()
             }
-            if (pairs.isEmpty()) {
-                finishSwitch()
-            } else {
-                val remaining = AtomicInteger(pairs.size)
-                for ((url, header) in pairs) {
-                    cm.setCookie(url, header) {
-                        if (remaining.decrementAndGet() == 0) {
-                            finishSwitch()
+            runCatching {
+                cm.removeAllCookies {
+                    runCatching { WebStorage.getInstance().deleteAllData() }
+                    runCatching { cm.setAcceptCookie(true) }
+                    if (pairs.isEmpty()) {
+                        finishSwitch()
+                    } else {
+                        val remaining = AtomicInteger(pairs.size)
+                        for ((url, header) in pairs) {
+                            runCatching {
+                                cm.setCookie(url, header) {
+                                    if (remaining.decrementAndGet() == 0) {
+                                        finishSwitch()
+                                    }
+                                }
+                            }.onFailure {
+                                if (remaining.decrementAndGet() == 0) {
+                                    finishSwitch()
+                                }
+                            }
                         }
                     }
                 }
+            }.onFailure {
+                synchronized(lock) {
+                    isSwitching = false
+                }
+                done()
+                onReady()
             }
         }
     }
@@ -236,7 +318,10 @@ object LegacyCookieVault {
     fun getCookieForUrl(ctx: Context, uuid: String, url: String): String? {
         val cleanUuid = uuid.trim()
         if (cleanUuid.isEmpty()) return null
-        if (activeUuid(ctx) == cleanUuid) {
+        val canReadLive = synchronized(lock) {
+            !isSwitching && (prefs(ctx).getString(KEY_ACTIVE_UUID, "") ?: "") == cleanUuid
+        }
+        if (canReadLive) {
             val live = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
             if (!live.isNullOrEmpty()) return live
         }
@@ -276,7 +361,7 @@ object LegacyCookieVault {
     ) {
         val cleanUuid = uuid.trim()
         ensureProfile(ctx, cleanUuid)
-        val isActive = synchronized(lock) {
+        synchronized(lock) {
             val map = loadProfileMapLocked(ctx, cleanUuid)
             for (rawHost in clearHosts) {
                 val host = rawHost.trim().trimStart('.').lowercase()
@@ -284,8 +369,6 @@ object LegacyCookieVault {
                 map.remove("https://$host/")
                 map.remove("http://$host/")
             }
-            val activeUrls = loadStringListLocked(ctx, KEY_ACTIVE_URLS)
-            val activeNow = (prefs(ctx).getString(KEY_ACTIVE_UUID, "") ?: "") == cleanUuid
             for ((targetUrl, header) in pairs) {
                 val hostUrl = normalizeHostUrl(targetUrl) ?: continue
                 val semi = header.indexOf(';')
@@ -297,60 +380,102 @@ object LegacyCookieVault {
                 val hostObj = map.optJSONObject(hostUrl) ?: JSONObject()
                 hostObj.put(name, header)
                 map.put(hostUrl, hostObj)
-                if (activeNow) activeUrls.add(hostUrl)
             }
             saveProfileMapLocked(ctx, cleanUuid, map)
-            if (activeNow) saveStringListLocked(ctx, KEY_ACTIVE_URLS, activeUrls)
-            activeNow
         }
-        if (!isActive || pairs.isEmpty()) {
+        if (pairs.isEmpty()) {
             onDone()
             return
         }
-        val cm = runCatching { CookieManager.getInstance() }.getOrNull()
-        if (cm == null) {
-            onDone()
-            return
-        }
-        cm.setAcceptCookie(true)
-        val clearOps = ArrayList<Pair<String, String>>()
-        for (rawHost in clearHosts) {
-            val host = rawHost.trim().trimStart('.').lowercase()
-            if (host.isEmpty() || host.contains('/') || host.contains(' ')) continue
-            val hostUrl = "https://$host/"
-            val existing = cm.getCookie(hostUrl)
-            if (!existing.isNullOrBlank()) {
-                for (part in existing.split(';')) {
-                    val eq = part.indexOf('=')
-                    if (eq <= 0) continue
-                    val cname = part.substring(0, eq).trim()
-                    if (cname.isEmpty()) continue
-                    clearOps.add(Pair(hostUrl, "$cname=; Path=/; Max-Age=0"))
-                    if (!cname.startsWith("__Host-")) {
-                        clearOps.add(Pair(hostUrl, "$cname=; Domain=.$host; Path=/; Max-Age=0"))
+        enqueueOp { done ->
+            val activeNow = synchronized(lock) {
+                val isActive = !isSwitching && (prefs(ctx).getString(KEY_ACTIVE_UUID, "") ?: "") == cleanUuid
+                if (isActive) {
+                    val activeUrls = loadStringListLocked(ctx, KEY_ACTIVE_URLS)
+                    for ((targetUrl, _) in pairs) {
+                        normalizeHostUrl(targetUrl)?.let { activeUrls.add(it) }
+                    }
+                    saveStringListLocked(ctx, KEY_ACTIVE_URLS, activeUrls)
+                }
+                isActive
+            }
+            if (!activeNow) {
+                done()
+                onDone()
+                return@enqueueOp
+            }
+            val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+            if (cm == null) {
+                done()
+                onDone()
+                return@enqueueOp
+            }
+            runCatching { cm.setAcceptCookie(true) }
+            val clearOps = ArrayList<Pair<String, String>>()
+            for (rawHost in clearHosts) {
+                val host = rawHost.trim().trimStart('.').lowercase()
+                if (host.isEmpty() || host.contains('/') || host.contains(' ')) continue
+                val hostUrl = "https://$host/"
+                val existing = runCatching { cm.getCookie(hostUrl) }.getOrNull()
+                if (!existing.isNullOrBlank()) {
+                    for (part in existing.split(';')) {
+                        val eq = part.indexOf('=')
+                        if (eq <= 0) continue
+                        val cname = part.substring(0, eq).trim()
+                        if (cname.isEmpty()) continue
+                        clearOps.add(Pair(hostUrl, "$cname=; Path=/; Max-Age=0"))
+                        if (!cname.startsWith("__Host-")) {
+                            clearOps.add(Pair(hostUrl, "$cname=; Domain=.$host; Path=/; Max-Age=0"))
+                        }
                     }
                 }
             }
-        }
-        val writePairs = {
-            val remaining = AtomicInteger(pairs.size)
-            for ((targetUrl, header) in pairs) {
-                cm.setCookie(targetUrl, header) {
-                    if (remaining.decrementAndGet() == 0) {
-                        cm.flush()
-                        onDone()
+            val finishOnce = AtomicBoolean(false)
+            val finishSet = {
+                if (finishOnce.compareAndSet(false, true)) {
+                    runCatching { cm.flush() }
+                    done()
+                    onDone()
+                }
+            }
+            val writePairs = {
+                val stillActive = synchronized(lock) {
+                    !isSwitching && (prefs(ctx).getString(KEY_ACTIVE_UUID, "") ?: "") == cleanUuid
+                }
+                if (!stillActive) {
+                    finishSet()
+                } else {
+                    val remaining = AtomicInteger(pairs.size)
+                    for ((targetUrl, header) in pairs) {
+                        runCatching {
+                            cm.setCookie(targetUrl, header) {
+                                if (remaining.decrementAndGet() == 0) {
+                                    finishSet()
+                                }
+                            }
+                        }.onFailure {
+                            if (remaining.decrementAndGet() == 0) {
+                                finishSet()
+                            }
+                        }
                     }
                 }
             }
-        }
-        if (clearOps.isEmpty()) {
-            writePairs()
-        } else {
-            val clearRemaining = AtomicInteger(clearOps.size)
-            for ((clearUrl, clearHeader) in clearOps) {
-                cm.setCookie(clearUrl, clearHeader) {
-                    if (clearRemaining.decrementAndGet() == 0) {
-                        writePairs()
+            if (clearOps.isEmpty()) {
+                writePairs()
+            } else {
+                val clearRemaining = AtomicInteger(clearOps.size)
+                for ((clearUrl, clearHeader) in clearOps) {
+                    runCatching {
+                        cm.setCookie(clearUrl, clearHeader) {
+                            if (clearRemaining.decrementAndGet() == 0) {
+                                writePairs()
+                            }
+                        }
+                    }.onFailure {
+                        if (clearRemaining.decrementAndGet() == 0) {
+                            writePairs()
+                        }
                     }
                 }
             }
@@ -421,12 +546,33 @@ object LegacyCookieVault {
             if (activeNow) {
                 editor.remove(KEY_ACTIVE_UUID).remove(KEY_ACTIVE_URLS)
             }
-            editor.apply()
+            editor.commit()
             activeNow
         }
         if (wasActive) {
-            runCatching { CookieManager.getInstance().removeAllCookies(null) }
-            runCatching { WebStorage.getInstance().deleteAllData() }
+            enqueueOp { done ->
+                val activeNow = synchronized(lock) { prefs(ctx).getString(KEY_ACTIVE_UUID, "") ?: "" }
+                if (activeNow.isNotEmpty()) {
+                    done()
+                    return@enqueueOp
+                }
+                val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+                if (cm == null) {
+                    runCatching { WebStorage.getInstance().deleteAllData() }
+                    done()
+                    return@enqueueOp
+                }
+                runCatching {
+                    cm.removeAllCookies {
+                        runCatching { WebStorage.getInstance().deleteAllData() }
+                        runCatching { cm.flush() }
+                        done()
+                    }
+                }.onFailure {
+                    runCatching { WebStorage.getInstance().deleteAllData() }
+                    done()
+                }
+            }
         }
     }
 }

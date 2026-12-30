@@ -186,6 +186,7 @@ fn reply_status_label(status: GroupReplyStatus) -> &'static str {
     GroupReplyStatus::Queued => "queued",
     GroupReplyStatus::Sending => "sending",
     GroupReplyStatus::Streaming => "streaming",
+    GroupReplyStatus::Reconciling => "reconciling",
     GroupReplyStatus::WaitingApproval => "waiting_approval",
     GroupReplyStatus::Done => "done",
     GroupReplyStatus::NeedsAuth => "needs_auth",

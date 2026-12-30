@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-dispatch-tunnel-status"
+description = "Enables the get_dispatch_tunnel_status command without any pre-configured scope."
+commands.allow = ["get_dispatch_tunnel_status"]
+
+[[permission]]
+identifier = "deny-get-dispatch-tunnel-status"
+description = "Denies the get_dispatch_tunnel_status command without any pre-configured scope."
+commands.deny = ["get_dispatch_tunnel_status"]

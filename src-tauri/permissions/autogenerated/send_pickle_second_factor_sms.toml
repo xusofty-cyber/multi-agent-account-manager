@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-send-pickle-second-factor-sms"
+description = "Enables the send_pickle_second_factor_sms command without any pre-configured scope."
+commands.allow = ["send_pickle_second_factor_sms"]
+
+[[permission]]
+identifier = "deny-send-pickle-second-factor-sms"
+description = "Denies the send_pickle_second_factor_sms command without any pre-configured scope."
+commands.deny = ["send_pickle_second_factor_sms"]

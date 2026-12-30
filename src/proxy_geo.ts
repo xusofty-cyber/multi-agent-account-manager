@@ -29,9 +29,20 @@ export interface IpPurityReportLike {
   sources: string[];
 }
 
+export interface NetworkDiagLike {
+  detectedTunIface?: string;
+  physicalIface?: string;
+  tunBypassStatus: string;
+  systemProxyUrl?: string;
+  dnsMode?: string;
+  nodeEndpoint?: string;
+  warnings?: string[];
+}
+
 export interface ProxyTestStageState {
   testing: boolean;
   stage: "relay" | "landing" | "exit_ip" | "done" | "error";
+  testRunId?: string;
   hasRelay: boolean;
   relayLabel?: string;
   relayIp?: string;
@@ -45,6 +56,7 @@ export interface ProxyTestStageState {
   exitLocation?: string;
   exitPurity?: IpPurityReportLike | null;
   purityLoading?: boolean;
+  networkDiag?: NetworkDiagLike | null;
   failedHop?: "relay" | "landing" | null;
   ok?: boolean;
   message?: string;
@@ -689,6 +701,67 @@ export function renderIpPurityCardHtml(
   `;
 }
 
+export function formatLocalHopDiagText(
+  diag: NetworkDiagLike | null | undefined,
+  english = false
+): { text: string; tone: "ok" | "warn" | "neutral" } {
+  if (!diag) {
+    return { text: english ? "Device" : "当前设备", tone: "neutral" };
+  }
+  const phys = (diag.physicalIface ?? "").trim();
+  const tun = (diag.detectedTunIface ?? "").trim();
+  switch (diag.tunBypassStatus) {
+    case "bypassed":
+      return {
+        text: english
+          ? `${phys || "NIC"} · ✓Bypassed ${tun || "TUN"}`
+          : `物理网卡 ${phys || "-"} · ✓已绕过 ${tun || "TUN"}`,
+        tone: "ok",
+      };
+    case "tun_not_bypassed":
+      return {
+        text: english
+          ? `⚠Via TUN ${tun || ""} · Not bypassed`
+          : `⚠经由本机 TUN ${tun || ""} · 未绕过`,
+        tone: "warn",
+      };
+    case "bypass_fallback":
+      return {
+        text: english
+          ? "⚠NIC bind failed · Fallback to system route"
+          : "⚠绑定物理网卡失败 · 已回退系统路由",
+        tone: "warn",
+      };
+    case "unsupported":
+      return {
+        text: english ? "⚠System VPN cannot be bypassed" : "⚠系统 VPN 无法绕过",
+        tone: "warn",
+      };
+    default:
+      return {
+        text: phys
+          ? english
+            ? `NIC ${phys}`
+            : `物理网卡 ${phys}`
+          : english
+            ? "Device"
+            : "当前设备",
+        tone: "neutral",
+      };
+  }
+}
+
+export function renderNetworkDiagWarningsHtml(
+  diag: NetworkDiagLike | null | undefined,
+  _english = false
+): string {
+  const warnings = (diag?.warnings ?? []).filter((w) => w && w.trim().length > 0);
+  if (warnings.length === 0) return "";
+  return `<div class="hop-diag-warnings">${warnings
+    .map((w) => `<div class="hop-diag-warn-item">⚠ ${escHtml(w)}</div>`)
+    .join("")}</div>`;
+}
+
 export function renderProxyHopTraceHtml(state: ProxyTestStageState, english = false): string {
   const hasRelay = Boolean(state.hasRelay);
   const doneOk = state.stage === "done" && state.ok === true;
@@ -754,6 +827,7 @@ export function renderProxyHopTraceHtml(state: ProxyTestStageState, english = fa
   }
 
   const localText = english ? "Local" : "本机";
+  const localDiag = formatLocalHopDiagText(state.networkDiag, english);
   const relayTitle = english ? "Pre-Proxy" : "前置代理";
   const landingTitle = english ? "Landing" : "落地节点";
   const targetTitle = shortenLabel(state.targetLabel || state.targetHost || (english ? "Target" : "目标"), 16);
@@ -906,6 +980,21 @@ export function renderProxyHopTraceHtml(state: ProxyTestStageState, english = fa
     footerHtml = `<div class="hop-footer-msg">${escHtml(state.message)}</div>`;
   }
 
+  const diag = state.networkDiag;
+  const endpointText = diag?.nodeEndpoint?.trim() || landingSubRaw || (english ? "Landing" : "落地节点");
+  const pathSegments: string[] = [
+    `${localText}(${localDiag.text})`,
+  ];
+  if (hasRelay) {
+    pathSegments.push(relaySubRaw || relayTitle);
+  }
+  pathSegments.push(`${landingTitle}(${endpointText})`);
+  pathSegments.push(`${targetTitle}${hasLatency ? `(${roundedMs}ms)` : ""}`);
+  const fullPathLineHtml = diag
+    ? `<div class="hop-path-line" title="${escHtml(pathSegments.join(" → "))}">${escHtml(pathSegments.join(" → "))}${diag.dnsMode ? ` <span class="hop-dns-tag">DNS: ${escHtml(diag.dnsMode)}</span>` : ""}</div>`
+    : "";
+  const diagWarningsHtml = renderNetworkDiagWarningsHtml(diag, english);
+
   return `
     <div class="${containerCls}" role="status" aria-live="polite">
       <div class="hop-row">
@@ -914,7 +1003,7 @@ export function renderProxyHopTraceHtml(state: ProxyTestStageState, english = fa
             <span class="hop-dot">⌘</span>
           </div>
           <div class="hop-title">${escHtml(localText)}</div>
-          <div class="hop-sub">${english ? "Device" : "当前设备"}</div>
+          <div class="hop-diag-pill is-${localDiag.tone}" title="${escHtml(localDiag.text)}">${escHtml(shortenLabel(localDiag.text, 22))}</div>
         </div>
         ${relayBlock}
         <div class="hop-node is-${landingNodeStatus}" data-hop="landing" title="${escHtml(state.landingLabel || "")}">
@@ -953,13 +1042,17 @@ export function renderProxyHopTraceHtml(state: ProxyTestStageState, english = fa
           }
         </div>
       </div>
+      ${fullPathLineHtml}
+      ${diagWarningsHtml}
       ${footerHtml}
       ${
         doneOk && state.exitPurity
           ? `<div class="hop-purity-wrap">${renderIpPurityCardHtml(state.exitPurity, english)}</div>`
-          : doneOk && state.exitIp && state.purityLoading
-            ? `<div class="hop-purity-loading">${english ? "Checking exit IP purity..." : "正在交叉检测出口 IP 纯净度…"}</div>`
-            : ""
+          : doneOk && !state.exitIp && state.purityLoading
+            ? `<div class="hop-purity-loading">${english ? "Node reachable, resolving exit IP & purity in background..." : "节点已通，后台查询出口地区与纯净度…"}</div>`
+            : doneOk && state.exitIp && state.purityLoading
+              ? `<div class="hop-purity-loading">${english ? "Checking exit IP purity..." : "正在交叉检测出口 IP 纯净度…"}</div>`
+              : ""
       }
     </div>
   `;
@@ -974,6 +1067,7 @@ export interface PoolTelemetryStripOptions {
   items: PoolTelemetryItem[];
   activeGeoFilter?: string;
   english?: boolean;
+  networkDiag?: NetworkDiagLike | null;
 }
 
 export function renderPoolTelemetryStripHtml(opts: PoolTelemetryStripOptions): string {
@@ -1040,6 +1134,19 @@ export function renderPoolTelemetryStripHtml(opts: PoolTelemetryStripOptions): s
     .filter(Boolean)
     .join(" ");
 
+  const poolDiag = opts.networkDiag;
+  const poolLocalDiag = poolDiag ? formatLocalHopDiagText(poolDiag, english) : null;
+  const poolDiagBarHtml = poolDiag
+    ? `<div class="pool-diag-bar is-${poolLocalDiag?.tone ?? "neutral"}">
+        <span class="pool-diag-status">${escHtml(poolLocalDiag?.text ?? "")}</span>
+        ${poolDiag.dnsMode ? `<span class="pool-diag-dns">DNS: ${escHtml(poolDiag.dnsMode)}</span>` : ""}
+        ${(poolDiag.warnings ?? [])
+          .filter((w) => w && w.trim().length > 0)
+          .map((w) => `<span class="pool-diag-warn">⚠ ${escHtml(w)}</span>`)
+          .join("")}
+      </div>`
+    : "";
+
   return `
     <div class="${fanoutCls}">
       <div class="pool-telemetry-top">
@@ -1072,6 +1179,7 @@ export function renderPoolTelemetryStripHtml(opts: PoolTelemetryStripOptions): s
           </div>
         </div>
       </div>
+      ${poolDiagBarHtml}
       ${
         topRegions.length > 0
           ? `<div class="pool-geo-chips">

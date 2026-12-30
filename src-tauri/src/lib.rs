@@ -1,5 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod cookie_vault;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;
@@ -9,7 +10,13 @@ mod hot_update;
 #[cfg(desktop)]
 mod im_channel;
 #[cfg(desktop)]
+mod dispatch_tunnel;
 mod mcp_bridge;
+mod protocol_hermes;
+mod protocol_orca;
+mod workspace_guard;
+#[cfg_attr(not(desktop), allow(dead_code))]
+mod memory_pressure;
 mod note_agent;
 mod observability;
 mod platform;
@@ -17,6 +24,7 @@ mod protocol_client;
 mod protocol_cue;
 mod protocol_dot;
 mod protocol_gemini;
+mod protocol_pickle;
 mod protocol_hark;
 mod muse_auto_relogin;
 mod muse_bus;
@@ -887,6 +895,172 @@ async fn cancel_gemini_browser_login(
     return Err("仅账号管理页可以取消 Gemini 登录等待".to_string());
   }
   mgr.cancel_gemini_browser_login(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn start_pickle_google_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  mode: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发起 Pickle Google 登录".to_string());
+  }
+  mgr.start_pickle_google_login(&app, &uuid, mode).await
+}
+
+#[tauri::command]
+async fn start_pickle_oauth_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  provider: String,
+  mode: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发起 Pickle OAuth 登录".to_string());
+  }
+  mgr.start_pickle_oauth_login(&app, &uuid, &provider, mode).await
+}
+
+#[tauri::command]
+async fn send_pickle_phone_code(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  phone: String,
+  region: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发送 Pickle 手机验证码".to_string());
+  }
+  mgr.send_pickle_phone_code(&app, &uuid, &phone, &region).await
+}
+
+#[tauri::command]
+async fn verify_pickle_phone_code(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  pending_id: String,
+  code: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以提交 Pickle 手机验证码".to_string());
+  }
+  mgr.verify_pickle_phone_code(&app, &uuid, &pending_id, &code).await
+}
+
+#[tauri::command]
+async fn launch_local_pickle_client(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动本机 Pickle 客户端".to_string());
+  }
+  mgr.launch_local_pickle_client(&app, uuid).await
+}
+
+#[tauri::command]
+async fn import_pickle_from_local_client(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导入本机 Pickle 会话".to_string());
+  }
+  mgr.import_pickle_from_local_client(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn verify_pickle_second_factor(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  method: String,
+  code: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以提交 Pickle 2FA 验证".to_string());
+  }
+  mgr.verify_pickle_second_factor(&app, &uuid, &method, &code).await
+}
+
+#[tauri::command]
+async fn send_pickle_second_factor_sms(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发送 Pickle 2FA 短信".to_string());
+  }
+  mgr.send_pickle_second_factor_sms(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn cancel_pickle_second_factor(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以取消 Pickle 2FA".to_string());
+  }
+  mgr.cancel_pickle_second_factor(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn import_pickle_session_tokens(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  raw_input: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导入 Pickle 凭据".to_string());
+  }
+  mgr.import_pickle_session_tokens(&app, &uuid, &raw_input).await
+}
+
+#[tauri::command]
+async fn refresh_pickle_account_status(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以刷新 Pickle 状态".to_string());
+  }
+  mgr.refresh_pickle_account_status(&app, &uuid).await
+}
+
+#[tauri::command]
+async fn logout_pickle_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以退出 Pickle 账号".to_string());
+  }
+  mgr.logout_pickle_account(&app, &uuid).await
 }
 
 #[tauri::command]
@@ -2962,6 +3136,121 @@ async fn delete_mcp_server(
   }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceGuardStateView {
+  config: workspace_guard::WorkspaceGuardConfig,
+  recent_audits: Vec<workspace_guard::WorkspaceAuditEntry>,
+}
+
+#[tauri::command]
+async fn get_workspace_guard_state(
+  webview: tauri::WebviewWindow,
+) -> Result<WorkspaceGuardStateView, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看工作区安全策略".to_string());
+  }
+  Ok(WorkspaceGuardStateView {
+    config: workspace_guard::get_guard_config(),
+    recent_audits: workspace_guard::read_recent_audits(50),
+  })
+}
+
+#[tauri::command]
+async fn set_workspace_guard_config(
+  webview: tauri::WebviewWindow,
+  config: workspace_guard::WorkspaceGuardConfig,
+) -> Result<workspace_guard::WorkspaceGuardConfig, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改工作区安全策略".to_string());
+  }
+  workspace_guard::save_guard_config(config)
+}
+
+#[tauri::command]
+async fn get_dispatch_tunnel_status(
+  webview: tauri::WebviewWindow,
+) -> Result<dispatch_tunnel::DispatchTunnelStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看远程隧道状态".to_string());
+  }
+  Ok(dispatch_tunnel::get_status().await)
+}
+
+#[tauri::command]
+async fn start_dispatch_tunnel(
+  webview: tauri::WebviewWindow,
+  mgr: State<'_, Arc<SessionManager>>,
+  mode: dispatch_tunnel::DispatchTunnelMode,
+) -> Result<dispatch_tunnel::DispatchTunnelStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动远程隧道".to_string());
+  }
+  let mcp_st = mgr.get_local_mcp_status();
+  if !mcp_st.running {
+    return Err("请先启动本地 HTTP MCP 服务，再开启外网/Tailscale 隧道".to_string());
+  }
+  dispatch_tunnel::start_tunnel(mode, mcp_st.port).await
+}
+
+#[tauri::command]
+async fn stop_dispatch_tunnel(
+  webview: tauri::WebviewWindow,
+) -> Result<dispatch_tunnel::DispatchTunnelStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止远程隧道".to_string());
+  }
+  Ok(dispatch_tunnel::stop_tunnel().await)
+}
+
+#[tauri::command]
+async fn probe_hermes_gateway_cmd(
+  webview: tauri::WebviewWindow,
+  base_url: String,
+  api_key: Option<String>,
+) -> Result<protocol_hermes::HermesHealthView, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以探测 Hermes 网关".to_string());
+  }
+  Ok(protocol_hermes::probe_hermes_gateway(&base_url, api_key.as_deref().unwrap_or("")).await)
+}
+
+#[tauri::command]
+async fn resolve_hermes_approval_cmd(
+  webview: tauri::WebviewWindow,
+  base_url: String,
+  api_key: Option<String>,
+  run_id: String,
+  decision: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以审批 Hermes 操作".to_string());
+  }
+  protocol_hermes::resolve_hermes_approval(&base_url, api_key.as_deref().unwrap_or(""), &run_id, &decision).await
+}
+
+#[tauri::command]
+async fn probe_orca_bots_cmd(
+  webview: tauri::WebviewWindow,
+  binary: Option<String>,
+  environment: Option<String>,
+) -> Result<protocol_orca::OrcaProbeResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以探测 Orca CLI".to_string());
+  }
+  Ok(protocol_orca::probe_orca_bots(binary.as_deref().unwrap_or(""), environment.as_deref()).await)
+}
+
+#[tauri::command]
+async fn discover_local_mcp_configs_cmd(
+  webview: tauri::WebviewWindow,
+) -> Result<Vec<workspace_guard::DiscoveredMcpSourceItem>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以扫描本机 MCP 配置".to_string());
+  }
+  Ok(workspace_guard::discover_local_mcp_configs())
+}
+
 #[tauri::command]
 async fn test_mcp_server(
   webview: tauri::Webview,
@@ -4195,6 +4484,62 @@ async fn sync_group_message_reply(
 }
 
 #[tauri::command]
+async fn delete_group_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除群聊消息".to_string());
+  }
+  mgr.delete_group_message(&app, group_id, msg_id).await
+}
+
+#[tauri::command]
+async fn edit_and_resend_group_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+  new_content: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以编辑重发群聊消息".to_string());
+  }
+  mgr.edit_and_resend_group_message(&app, group_id, msg_id, new_content).await
+}
+
+#[tauri::command]
+async fn search_group_messages(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  query: String,
+  limit: Option<usize>,
+) -> Result<Vec<crate::storage::GroupChatMessage>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可执行该操作".to_string());
+  }
+  mgr.search_group_messages(group_id, query, limit).await
+}
+
+#[tauri::command]
+async fn reconcile_group_unconfirmed_messages(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: Option<String>,
+) -> Result<usize, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可执行该操作".to_string());
+  }
+  mgr.reconcile_group_unconfirmed_messages(&app, group_id).await
+}
+
+#[tauri::command]
 async fn clear_group_messages(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -4852,6 +5197,7 @@ pub fn run() {
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
       let cleanup_dir = app_data_dir.clone();
+      workspace_guard::init_workspace_guard(&app_data_dir);
       #[cfg(desktop)]
       let win_state_path = desktop_window_state_path(&app_data_dir);
       std::thread::spawn(move || cleanup_stale_dropped_attachments(cleanup_dir));
@@ -5394,6 +5740,18 @@ pub fn run() {
       logout_dot_account,
       start_gemini_browser_login,
       cancel_gemini_browser_login,
+      start_pickle_google_login,
+      start_pickle_oauth_login,
+      send_pickle_phone_code,
+      verify_pickle_phone_code,
+      launch_local_pickle_client,
+      import_pickle_from_local_client,
+      verify_pickle_second_factor,
+      send_pickle_second_factor_sms,
+      cancel_pickle_second_factor,
+      import_pickle_session_tokens,
+      refresh_pickle_account_status,
+      logout_pickle_account,
       send_xiaodou_sms_code,
       login_xiaodou_sms_code,
       open_xiaodou_sso_login,
@@ -5494,6 +5852,10 @@ pub fn run() {
       stage_dropped_attachment_chunk,
       apply_studio_workflow_from_chat,
       sync_group_message_reply,
+      delete_group_message,
+      edit_and_resend_group_message,
+      search_group_messages,
+      reconcile_group_unconfirmed_messages,
       clear_group_messages,
       start_group_new_topic,
       update_group_knowledge,
@@ -5512,6 +5874,15 @@ pub fn run() {
       upsert_mcp_server,
       delete_mcp_server,
       test_mcp_server,
+      get_workspace_guard_state,
+      set_workspace_guard_config,
+      discover_local_mcp_configs_cmd,
+      probe_hermes_gateway_cmd,
+      resolve_hermes_approval_cmd,
+      probe_orca_bots_cmd,
+      get_dispatch_tunnel_status,
+      start_dispatch_tunnel,
+      stop_dispatch_tunnel,
       pick_local_attachment_files,
       read_clipboard_image,
       convert_heic_to_jpeg,
@@ -5602,6 +5973,7 @@ pub fn run() {
         }
         extensions::on_app_exit();
         singbox_sidecar::shutdown_all();
+        dispatch_tunnel::stop_tunnel_sync();
       }
       #[cfg(target_os = "macos")]
       if let tauri::RunEvent::Reopen {

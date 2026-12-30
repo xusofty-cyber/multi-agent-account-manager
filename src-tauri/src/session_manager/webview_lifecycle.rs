@@ -87,15 +87,24 @@ impl SessionManager {
     };
 
     let min_cap = parsed_entries.len().saturating_add(1).max(2);
-    let mut prewarm_errs: Vec<String> = Vec::new();
-    for acc in missing_accounts {
-      if let Err(err) = self
-        .prewarm_desktop_account_internal(app, acc.clone(), true, Some(min_cap), true)
-        .await
-      {
-        prewarm_errs.push(format!("{}: {err}", acc.alias));
+    let tasks = missing_accounts.into_iter().map(|acc| {
+      let mgr = Arc::clone(self);
+      let app_c = app.clone();
+      let alias = acc.alias.clone();
+      async move {
+        let res = mgr
+          .prewarm_desktop_account_internal(&app_c, acc, true, Some(min_cap), true)
+          .await;
+        if res.is_ok() {
+          let locked = mgr.inner.lock().await;
+          mgr.sync_visible_extra_view_ids(&locked);
+          Self::apply_desktop_layout_locked(&app_c, &locked);
+        }
+        res.map_err(|err| format!("{alias}: {err}"))
       }
-    }
+    });
+    let results = futures_util::future::join_all(tasks).await;
+    let prewarm_errs: Vec<String> = results.into_iter().filter_map(Result::err).collect();
 
     let mut locked = self.inner.lock().await;
     let now = now_ms();
@@ -2898,20 +2907,23 @@ impl SessionManager {
             let host_uuid_peers = key_for_load.uuid.clone();
             let wv_label_peers = wv.label().to_string();
             tauri::async_runtime::spawn(async move {
-              let snap = mgr_peers.get_snapshot().await;
-              let peers: Vec<serde_json::Value> = snap
-                .accounts
-                .iter()
-                .filter(|a| a.provider_id.is_muse() && a.uuid != host_uuid_peers)
-                .map(|a| {
-                  serde_json::json!({
-                    "uuid": a.uuid,
-                    "alias": a.alias,
-                    "email": a.account_email,
-                    "userId": a.remote_user_id,
+              let peers: Vec<serde_json::Value> = {
+                let locked = mgr_peers.inner.lock().await;
+                locked
+                  .store
+                  .accounts
+                  .iter()
+                  .filter(|a| a.provider_id.is_muse() && a.uuid != host_uuid_peers)
+                  .map(|a| {
+                    serde_json::json!({
+                      "uuid": a.uuid,
+                      "alias": a.alias,
+                      "email": a.account_email,
+                      "userId": a.remote_user_id,
+                    })
                   })
-                })
-                .collect();
+                  .collect()
+              };
               if let Ok(peers_json) = serde_json::to_string(&peers) {
                 if let Some(target_wv) = app_peers.get_webview(&wv_label_peers) {
                   let _ = target_wv.eval(&format!(
@@ -3111,22 +3123,29 @@ impl SessionManager {
     let webview = main_win.add_child(build(), init_pos, init_size)
       .map_err(|error| format!("创建独立账号视图失败: {error}"))?;
 
-    let (effective_zoom, keep_behind, keep_offscreen_win) = {
+    let (effective_zoom, keep_behind, keep_offscreen_win, is_extra_visible) = {
       let locked = self.inner.lock().await;
       locked.invalidate_webview_layout_cache(webview.label());
       let eff = self.effective_webview_zoom_locked(&locked, key);
       locked.record_extra_zoom_cache(webview.label(), eff, self.ui_zoom_factor());
       let in_flight = locked.in_flight_group_members.contains_key(key);
+      let extra_vis = !locked.desktop_extra_blocked
+        && locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key);
       (
         eff,
         cfg!(target_os = "macos")
           && locked.active_slot.as_ref().is_none_or(|s| !s.committed)
           && in_flight,
         cfg!(windows) && in_flight,
+        extra_vis,
       )
     };
     let _ = webview.set_zoom(effective_zoom);
-    if keep_behind {
+    if is_extra_visible {
+      let locked = self.inner.lock().await;
+      self.sync_visible_extra_view_ids(&locked);
+      Self::apply_desktop_layout_locked(app, &locked);
+    } else if keep_behind {
       #[cfg(target_os = "macos")]
       if let Some(mgr_wv) = app.get_webview("manager") {
         platform::raise_macos_webview_to_front(&mgr_wv);
@@ -3151,7 +3170,7 @@ impl SessionManager {
   ) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
-      for wait_ms in [2500_u64, 2000_u64, 2500_u64, 3000_u64, 4000_u64, 5000_u64] {
+      for wait_ms in [800_u64, 1000_u64, 1500_u64, 2000_u64, 3000_u64, 4000_u64] {
         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
         let probe_target = {
           let locked = mgr.inner.lock().await;
@@ -5551,7 +5570,13 @@ impl SessionManager {
         }
         if key.provider_id.is_muse() && probe.video_limit_hit && !last_video_limit_hit {
           if !mgr.is_account_video_cooled(&key.provider_id, &key.uuid).await {
-            mgr.mark_muse_video_quota_cooldown(&app, &key.uuid).await;
+            mgr
+              .mark_muse_video_quota_cooldown_with_reason(
+                &app,
+                &key.uuid,
+                probe.video_limit_reason.as_deref(),
+              )
+              .await;
           }
         }
         last_video_limit_hit = probe.video_limit_hit;
@@ -5842,6 +5867,12 @@ impl SessionManager {
       .get("videoLimitHit")
       .and_then(|v| v.as_bool())
       .unwrap_or(false);
+    let video_limit_reason = val
+      .get("videoLimitReason")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string);
 
     Some(DesktopProbeResult {
       is_auth,
@@ -5859,6 +5890,7 @@ impl SessionManager {
       quota_detail,
       pending_hotkey,
       video_limit_hit,
+      video_limit_reason,
     })
   }
 
@@ -6075,6 +6107,28 @@ impl SessionManager {
     view_instance_id: u64,
     reason: &str,
   ) {
+    {
+      let locked = self.inner.lock().await;
+      let pdir = locked.app_data_dir.join("profiles").join(&key.uuid);
+      let recently_synced = locked
+        .recent_synced_cookie_keys
+        .get(&key)
+        .is_some_and(|ts| now_ms().saturating_sub(*ts) <= 180_000);
+      if view_instance_id == 0
+        && recently_synced
+        && (Self::load_deferred_windows_cookies(&pdir).is_some()
+          || !reason.starts_with("webview"))
+      {
+        crate::observability::log_account_audit(
+          key.provider_id.as_str(),
+          &key.uuid,
+          "auth_state",
+          "preserve_synced",
+          reason,
+        );
+        return;
+      }
+    }
     self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
     self.invalidate_sync_cookie_cache(&base_account_key(&key));
     if key.provider_id.is_cue() {
@@ -6294,10 +6348,23 @@ impl SessionManager {
           .as_deref()
           .and_then(crate::storage::normalize_account_email)
       });
-    if let Some(email) = detected_email {
+    let prev_email = target.account_email.clone();
+    let email_changed = detected_email
+      .as_deref()
+      .is_some_and(|e| prev_email.as_deref() != Some(e));
+    if let Some(ref email) = detected_email {
       if target.account_email.as_deref() != Some(email.as_str()) {
-        target.account_email = Some(email);
+        target.account_email = Some(email.clone());
         changed = true;
+      }
+    }
+    if email_changed {
+      if let (Some(old_email), Some(new_email)) = (&prev_email, &detected_email) {
+        if target.alias.eq_ignore_ascii_case(old_email) {
+          target.alias = new_email.clone();
+          alias_updated = Some(new_email.clone());
+          changed = true;
+        }
       }
     }
 
@@ -6337,7 +6404,7 @@ impl SessionManager {
           .avatar_url
           .as_deref()
           .is_some_and(|cur| cur.starts_with("data:image/") && cur.len() >= 1200);
-        let degraded = existing_rich && clean_av.len() < 900;
+        let degraded = !email_changed && existing_rich && clean_av.len() < 900;
         if !degraded && target.avatar_url.as_deref() != Some(clean_av) {
           target.avatar_url = Some(clean_av.to_string());
           changed = true;
@@ -6345,10 +6412,11 @@ impl SessionManager {
       } else if (clean_av.starts_with("https://") || clean_av.starts_with("http://"))
         && clean_av.len() < 2048
       {
-        let has_cached_data = target
-          .avatar_url
-          .as_deref()
-          .is_some_and(|cur| cur.starts_with("data:image/"));
+        let has_cached_data = !email_changed
+          && target
+            .avatar_url
+            .as_deref()
+            .is_some_and(|cur| cur.starts_with("data:image/"));
         if !has_cached_data && target.avatar_url.as_deref() != Some(clean_av) {
           target.avatar_url = Some(clean_av.to_string());
           changed = true;
@@ -6384,13 +6452,41 @@ impl SessionManager {
       && (became_authenticated
         || (target.cookie_expires_at_ms.is_none() && !target.cookie_session_only));
 
+    let duplicate_notice = if email_changed || became_authenticated {
+      detected_email.as_deref().and_then(|email| {
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| {
+            a.provider_id == key.provider_id
+              && a.uuid != key.uuid
+              && a.account_email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(email))
+          })
+          .map(|other| {
+            format!(
+              "检测到当前槽位与「{}」登录了同一账号（{}），可能因系统浏览器复用会话导致重复登录，请重新登录或切换浏览器账号",
+              other.alias, email
+            )
+          })
+      })
+    } else {
+      None
+    };
+    let has_duplicate_notice = duplicate_notice.is_some();
+    if let Some(msg) = duplicate_notice {
+      locked.notice = Some(msg);
+    }
+
     let snap_opt = if changed {
       if locked.persist_metadata().is_ok() {
         Some(Self::snapshot_from_locked(locked))
       } else {
         None
       }
-    } else if cleared_err {
+    } else if cleared_err || has_duplicate_notice {
       Some(Self::snapshot_from_locked(locked))
     } else {
       None
@@ -6453,7 +6549,7 @@ impl SessionManager {
       )
     };
 
-    if became_authenticated {
+    if became_authenticated && view_instance_id > 0 {
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
       self.invalidate_sync_cookie_cache(&base_account_key(&key));
       let pdir = {

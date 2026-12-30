@@ -17,15 +17,38 @@ import (
 )
 
 var (
-	bypassNetHandle atomic.Uint64
-	protectMu       sync.Mutex
-	protectPath     string
-	protectListener *net.UnixListener
+	bypassNetHandle  atomic.Uint64
+	protectFailCount atomic.Uint64
+	protectMu        sync.Mutex
+	protectPath      string
+	protectListener  *net.UnixListener
 )
 
 //export DiehaoSingBoxSetBypassNetwork
 func DiehaoSingBoxSetBypassNetwork(netHandle C.uint64_t) {
 	bypassNetHandle.Store(uint64(netHandle))
+}
+
+//export DiehaoSingBoxProtectFailCount
+func DiehaoSingBoxProtectFailCount() C.uint64_t {
+	return C.uint64_t(protectFailCount.Load())
+}
+
+//export DiehaoSingBoxProbeProtect
+func DiehaoSingBoxProbeProtect(_ *C.char) C.int {
+	handle := bypassNetHandle.Load()
+	if handle == 0 {
+		return -1
+	}
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		return -1
+	}
+	defer syscall.Close(fd)
+	if rc := C.android_setsocknetwork(C.net_handle_t(handle), C.int(fd)); rc != 0 {
+		return -1
+	}
+	return 0
 }
 
 func handleProtectConn(conn *net.UnixConn) {
@@ -41,19 +64,24 @@ func handleProtectConn(conn *net.UnixConn) {
 		return
 	}
 	handle := bypassNetHandle.Load()
+	var protectErr byte = 0
 	for _, msg := range msgs {
 		fds, err := syscall.ParseUnixRights(&msg)
 		if err != nil {
+			protectErr = 1
 			continue
 		}
 		for _, fd := range fds {
 			if handle != 0 {
-				_ = C.android_setsocknetwork(C.net_handle_t(handle), C.int(fd))
+				if rc := C.android_setsocknetwork(C.net_handle_t(handle), C.int(fd)); rc != 0 {
+					protectErr = 1
+					protectFailCount.Add(1)
+				}
 			}
 			_ = syscall.Close(fd)
 		}
 	}
-	_, _ = conn.Write([]byte{0})
+	_, _ = conn.Write([]byte{protectErr})
 }
 
 //export DiehaoSingBoxEnsureProtectServer

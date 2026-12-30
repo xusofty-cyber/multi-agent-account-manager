@@ -2015,16 +2015,60 @@ pub fn position_macos_traffic_lights(window: &tauri::Window, x: f64, center_y: f
 #[cfg(windows)]
 pub fn raise_windows_webview_to_front(webview: &tauri::Webview) {
   let _ = webview.with_webview(|platform_wv| unsafe {
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-      SetWindowPos, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-      SWP_NOSIZE,
+      GetClientRect, GetWindow, GetWindowRect, SetWindowPos, GW_CHILD, GW_HWNDNEXT, HWND_TOP,
+      SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     };
 
-    let mut hwnd = HWND::default();
-    if platform_wv.controller().ParentWindow(&mut hwnd).is_ok() && !hwnd.is_invalid() {
+    let mut parent = HWND::default();
+    if platform_wv.controller().ParentWindow(&mut parent).is_err() || parent.is_invalid() {
+      return;
+    }
+    let mut target_bounds = RECT::default();
+    if platform_wv.controller().Bounds(&mut target_bounds).is_err() {
+      return;
+    }
+    let target_w = target_bounds.right - target_bounds.left;
+    let target_h = target_bounds.bottom - target_bounds.top;
+    if target_w <= 1 || target_h <= 1 {
+      return;
+    }
+
+    let mut p_win = RECT::default();
+    let mut p_cli = RECT::default();
+    let _ = GetWindowRect(parent, &mut p_win);
+    let _ = GetClientRect(parent, &mut p_cli);
+    let frame_w = (p_win.right - p_win.left) - (p_cli.right - p_cli.left);
+    let border_x = frame_w / 2;
+    let client_origin_x = p_win.left + border_x;
+    let client_origin_y = p_win.bottom - border_x - (p_cli.bottom - p_cli.top);
+
+    let mut best_child: Option<HWND> = None;
+    let mut best_score = i32::MAX;
+    let mut child = GetWindow(parent, GW_CHILD).unwrap_or_default();
+    while !child.is_invalid() {
+      let mut cr = RECT::default();
+      if GetWindowRect(child, &mut cr).is_ok() {
+        let cw = cr.right - cr.left;
+        let ch = cr.bottom - cr.top;
+        let rel_x = cr.left - client_origin_x;
+        let rel_y = cr.top - client_origin_y;
+        let diff = (cw - target_w).abs()
+          + (ch - target_h).abs()
+          + (rel_x - target_bounds.left).abs()
+          + (rel_y - target_bounds.top).abs();
+        if diff <= 16 && diff < best_score {
+          best_score = diff;
+          best_child = Some(child);
+        }
+      }
+      child = GetWindow(child, GW_HWNDNEXT).unwrap_or_default();
+    }
+
+    if let Some(target_hwnd) = best_child {
       let _ = SetWindowPos(
-        hwnd,
+        target_hwnd,
         Some(HWND_TOP),
         0,
         0,
@@ -6314,6 +6358,24 @@ pub struct IpPurityReport {
   pub sources: Vec<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDiag {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub detected_tun_iface: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub physical_iface: Option<String>,
+  pub tun_bypass_status: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub system_proxy_url: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub dns_mode: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub node_endpoint: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyTestResult {
@@ -6339,6 +6401,10 @@ pub struct ProxyTestResult {
   pub relay_location: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub landing_label: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub network_diag: Option<NetworkDiag>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub test_run_id: Option<String>,
 }
 
 #[allow(deprecated)]
@@ -6640,8 +6706,8 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
 
   let mut builder = new_reqwest_client_builder()
     .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-    .connect_timeout(std::time::Duration::from_secs(12))
-    .timeout(std::time::Duration::from_secs(15))
+    .connect_timeout(std::time::Duration::from_secs(5))
+    .timeout(std::time::Duration::from_secs(6))
     .pool_max_idle_per_host(1)
     .redirect(reqwest::redirect::Policy::none());
 
@@ -6680,11 +6746,10 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
       let retry_res = send_probe(true).await;
       let cold_ms = retry_start.elapsed().as_millis() as u64;
       res = retry_res;
-      return finish_two_phase_probe(
+      return finish_single_probe(
         res,
         cold_ms,
         use_get,
-        &send_probe,
         target_host,
         used_proxy,
         effective_proxy_url.as_ref(),
@@ -6693,11 +6758,10 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     }
   }
   let cold_ms = start.elapsed().as_millis() as u64;
-  finish_two_phase_probe(
+  finish_single_probe(
     res,
     cold_ms,
     use_get,
-    &send_probe,
     target_host,
     used_proxy,
     effective_proxy_url.as_ref(),
@@ -6705,19 +6769,14 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
   .await
 }
 
-async fn finish_two_phase_probe<F, Fut>(
+async fn finish_single_probe(
   cold_res: Result<reqwest::Response, reqwest::Error>,
   cold_ms: u64,
   use_get: bool,
-  send_probe: &F,
   target_host: String,
   used_proxy: bool,
   effective_proxy: Option<&url::Url>,
-) -> Result<ProxyTestResult, String>
-where
-  F: Fn(bool) -> Fut,
-  Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
-{
+) -> Result<ProxyTestResult, String> {
   let prefix = if used_proxy { "代理连通" } else { "系统网络连通" };
   let err_prefix = if used_proxy { "代理不可用" } else { "连接失败" };
 
@@ -6740,6 +6799,8 @@ where
         relay_ip: None,
         relay_location: None,
         landing_label: None,
+        network_diag: None,
+        test_run_id: None,
       });
     }
   };
@@ -6774,41 +6835,9 @@ where
       relay_ip: None,
       relay_location: None,
       landing_label: None,
+      network_diag: None,
+      test_run_id: None,
     });
-  }
-
-  let warm_start = std::time::Instant::now();
-  let warm_res = send_probe(use_get).await;
-  let warm_ms = warm_start.elapsed().as_millis() as u64;
-
-  if let Ok(warm_resp) = warm_res {
-    let warm_code = warm_resp.status().as_u16();
-    if !use_get {
-      let _ = warm_resp.bytes().await;
-    } else {
-      drop(warm_resp);
-    }
-    if classify_proxy_probe_status(warm_code).is_ok() {
-      let latency_ms = warm_ms.max(1);
-      return Ok(ProxyTestResult {
-        ok: true,
-        latency_ms,
-        status_code: Some(warm_code),
-        target_host: target_host.clone(),
-        used_proxy,
-        message: format!(
-          "{prefix} · {target_host} · 延迟 {latency_ms}ms（首连 {cold_ms}ms · HTTP {warm_code}）"
-        ),
-        exit_ip: None,
-        exit_location: None,
-        exit_purity: None,
-        route_label: None,
-        relay_label: None,
-        relay_ip: None,
-        relay_location: None,
-        landing_label: None,
-      });
-    }
   }
 
   let latency_ms = cold_ms.max(1);
@@ -6818,7 +6847,7 @@ where
     status_code: Some(code),
     target_host: target_host.clone(),
     used_proxy,
-    message: format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
+    message: format!("{prefix} · {target_host} · 延迟 {latency_ms}ms (HTTP {code})"),
     exit_ip: None,
     exit_location: None,
     exit_purity: None,
@@ -6827,21 +6856,21 @@ where
     relay_ip: None,
     relay_location: None,
     landing_label: None,
+    network_diag: None,
+    test_run_id: None,
   })
 }
 
-const PROXY_LATENCY_PROBE_URLS: [&str; 3] = [
-  "http://www.gstatic.com/generate_204",
-  "http://cp.cloudflare.com/generate_204",
-  "http://connectivitycheck.gstatic.com/generate_204",
-];
+pub const PROXY_LATENCY_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
+#[allow(dead_code)]
+const PROXY_LATENCY_PROBE_URLS: [&str; 1] = [PROXY_LATENCY_PROBE_URL];
 
 async fn probe_generate_204(
   client: &reqwest::Client,
   url: &str,
   used_proxy: bool,
   effective_proxy: Option<&url::Url>,
-) -> (ProxyTestResult, bool) {
+) -> ProxyTestResult {
   let prefix = if used_proxy { "代理连通" } else { "系统网络连通" };
   let err_prefix = if used_proxy { "代理不可用" } else { "连接失败" };
   let target_host = url::Url::parse(url)
@@ -6856,42 +6885,14 @@ async fn probe_generate_204(
   let resp = match res {
     Ok(r) => r,
     Err(err) => {
-      let should_fallback = !(err.is_connect() && elapsed_ms < 50);
       let reason = describe_proxy_probe_error(&err, used_proxy, effective_proxy, elapsed_ms, true);
-      return (
-        ProxyTestResult {
-          ok: false,
-          latency_ms: elapsed_ms,
-          status_code: None,
-          target_host,
-          used_proxy,
-          message: format!("{err_prefix}（{reason}，耗时 {elapsed_ms} ms）"),
-          exit_ip: None,
-          exit_location: None,
-          exit_purity: None,
-          route_label: None,
-          relay_label: None,
-          relay_ip: None,
-          relay_location: None,
-          landing_label: None,
-        },
-        should_fallback,
-      );
-    }
-  };
-
-  let code = resp.status().as_u16();
-  let _ = resp.bytes().await;
-  if let Err(reason) = classify_proxy_probe_status(code) {
-    let should_fallback = code != 407;
-    return (
-      ProxyTestResult {
+      return ProxyTestResult {
         ok: false,
         latency_ms: elapsed_ms,
-        status_code: Some(code),
+        status_code: None,
         target_host,
         used_proxy,
-        message: format!("{err_prefix} · {reason}（耗时 {elapsed_ms} ms）"),
+        message: format!("{err_prefix}（{reason}，耗时 {elapsed_ms} ms）"),
         exit_ip: None,
         exit_location: None,
         exit_purity: None,
@@ -6900,38 +6901,22 @@ async fn probe_generate_204(
         relay_ip: None,
         relay_location: None,
         landing_label: None,
-      },
-      should_fallback,
-    );
-  }
-
-  let mut latency_ms = elapsed_ms.max(1);
-  if let Ok(Ok(warm_resp)) = tokio::time::timeout(
-    std::time::Duration::from_secs(5),
-    async {
-      let s = std::time::Instant::now();
-      let r = client.get(url).send().await;
-      (s.elapsed().as_millis() as u64, r)
-    },
-  )
-  .await
-  .map(|(ms, r)| r.map(|resp| (ms, resp)))
-  {
-    let warm_code = warm_resp.0;
-    let warm_status = warm_resp.1.status().as_u16();
-    let _ = warm_resp.1.bytes().await;
-    if classify_proxy_probe_status(warm_status).is_ok() {
-      latency_ms = warm_code.min(elapsed_ms).max(1);
+        network_diag: None,
+        test_run_id: None,
+      };
     }
-  }
-  (
-    ProxyTestResult {
-      ok: true,
-      latency_ms,
+  };
+
+  let code = resp.status().as_u16();
+  let _ = resp.bytes().await;
+  if let Err(reason) = classify_proxy_probe_status(code) {
+    return ProxyTestResult {
+      ok: false,
+      latency_ms: elapsed_ms,
       status_code: Some(code),
       target_host,
       used_proxy,
-      message: format!("{prefix} · 延迟 {latency_ms}ms (HTTP {code})"),
+      message: format!("{err_prefix} · {reason}（耗时 {elapsed_ms} ms）"),
       exit_ip: None,
       exit_location: None,
       exit_purity: None,
@@ -6940,26 +6925,54 @@ async fn probe_generate_204(
       relay_ip: None,
       relay_location: None,
       landing_label: None,
-    },
-    false,
-  )
+      network_diag: None,
+      test_run_id: None,
+    };
+  }
+
+  let latency_ms = elapsed_ms.max(1);
+  ProxyTestResult {
+    ok: true,
+    latency_ms,
+    status_code: Some(code),
+    target_host,
+    used_proxy,
+    message: format!("{prefix} · 延迟 {latency_ms}ms (HTTP {code})"),
+    exit_ip: None,
+    exit_location: None,
+    exit_purity: None,
+    route_label: None,
+    relay_label: None,
+    relay_ip: None,
+    relay_location: None,
+    landing_label: None,
+    network_diag: None,
+    test_run_id: None,
+  }
 }
 
-pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult, String> {
+pub async fn test_proxy_node_latency_with_options(
+  raw_proxy: &str,
+  skip_system_proxy: bool,
+) -> Result<ProxyTestResult, String> {
   let proxy_opt = parse_account_proxy(raw_proxy)?;
   let used_proxy = proxy_opt.is_some();
 
   let mut builder = new_reqwest_client_builder_with_alpn(true)
     .http1_only()
     .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-    .connect_timeout(std::time::Duration::from_secs(10))
-    .timeout(std::time::Duration::from_secs(12))
+    .connect_timeout(std::time::Duration::from_millis(3500))
+    .timeout(std::time::Duration::from_millis(4500))
     .pool_max_idle_per_host(1)
     .redirect(reqwest::redirect::Policy::none());
 
   let mut effective_proxy_url: Option<url::Url> = None;
   if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
+    let effective = if skip_system_proxy {
+      crate::proxy_bridge::resolve_local_http_proxy_direct(proxy_url)?
+    } else {
+      crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?
+    };
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
@@ -6970,25 +6983,35 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
     .build()
     .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
 
-  let mut last_res: Option<ProxyTestResult> = None;
-  for url in PROXY_LATENCY_PROBE_URLS {
-    let (res, should_fallback) =
-      probe_generate_204(&client, url, used_proxy, effective_proxy_url.as_ref()).await;
-    if res.ok || !should_fallback {
-      return Ok(res);
-    }
-    last_res = Some(res);
-  }
-  Ok(last_res.expect("PROXY_LATENCY_PROBE_URLS is non-empty"))
+  Ok(probe_generate_204(
+    &client,
+    PROXY_LATENCY_PROBE_URL,
+    used_proxy,
+    effective_proxy_url.as_ref(),
+  )
+  .await)
+}
+
+#[allow(dead_code)]
+pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult, String> {
+  test_proxy_node_latency_with_options(raw_proxy, true).await
 }
 
 pub async fn test_proxy_node_for_target(
   raw_proxy: &str,
   target_url: Option<&str>,
 ) -> Result<ProxyTestResult, String> {
+  test_proxy_node_for_target_with_options(raw_proxy, target_url, false).await
+}
+
+pub async fn test_proxy_node_for_target_with_options(
+  raw_proxy: &str,
+  target_url: Option<&str>,
+  skip_system_proxy: bool,
+) -> Result<ProxyTestResult, String> {
   let clean_target = target_url.map(str::trim).filter(|s| !s.is_empty());
   let Some(url) = clean_target else {
-    return test_proxy_node_latency(raw_proxy).await;
+    return test_proxy_node_latency_with_options(raw_proxy, skip_system_proxy).await;
   };
   let proxy_opt = parse_account_proxy(raw_proxy)?;
   let used_proxy = proxy_opt.is_some();
@@ -6999,14 +7022,18 @@ pub async fn test_proxy_node_for_target(
 
   let mut builder = new_reqwest_client_builder_with_alpn(true)
     .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-    .connect_timeout(std::time::Duration::from_secs(8))
-    .timeout(std::time::Duration::from_secs(12))
+    .connect_timeout(std::time::Duration::from_millis(4500))
+    .timeout(std::time::Duration::from_millis(6000))
     .pool_max_idle_per_host(1)
     .redirect(reqwest::redirect::Policy::limited(2));
 
   let mut effective_proxy_url: Option<url::Url> = None;
   if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
+    let effective = if skip_system_proxy {
+      crate::proxy_bridge::resolve_local_http_proxy_direct(proxy_url)?
+    } else {
+      crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?
+    };
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
@@ -7050,6 +7077,8 @@ pub async fn test_proxy_node_for_target(
         relay_ip: None,
         relay_location: None,
         landing_label: None,
+        network_diag: None,
+        test_run_id: None,
       });
     }
   };
@@ -7100,6 +7129,8 @@ pub async fn test_proxy_node_for_target(
       relay_ip: None,
       relay_location: None,
       landing_label: None,
+      network_diag: None,
+      test_run_id: None,
     });
   }
   if cf_challenge || matches!(code, 403 | 429 | 451) || blocked_by_body {
@@ -7118,6 +7149,8 @@ pub async fn test_proxy_node_for_target(
       relay_ip: None,
       relay_location: None,
       landing_label: None,
+      network_diag: None,
+      test_run_id: None,
     });
   }
   if code >= 500 {
@@ -7136,34 +7169,18 @@ pub async fn test_proxy_node_for_target(
       relay_ip: None,
       relay_location: None,
       landing_label: None,
+      network_diag: None,
+      test_run_id: None,
     });
   }
   if code < 400 || code == 401 {
-    let mut final_latency_ms = latency_ms;
-    if let Ok((warm_ms, Ok(warm_resp))) = tokio::time::timeout(
-      std::time::Duration::from_secs(4),
-      async {
-        let s = std::time::Instant::now();
-        let r = client
-          .head(url)
-          .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml,*/*")
-          .send()
-          .await;
-        (s.elapsed().as_millis() as u64, r)
-      },
-    )
-    .await
-    {
-      let _ = warm_resp.status();
-      final_latency_ms = warm_ms.min(latency_ms).max(1);
-    }
     return Ok(ProxyTestResult {
       ok: true,
-      latency_ms: final_latency_ms,
+      latency_ms,
       status_code: Some(code),
       target_host,
       used_proxy,
-      message: format!("目标站可达 · 延迟 {final_latency_ms}ms (HTTP {code})"),
+      message: format!("目标站可达 · 延迟 {latency_ms}ms (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
       exit_purity: None,
@@ -7172,6 +7189,8 @@ pub async fn test_proxy_node_for_target(
       relay_ip: None,
       relay_location: None,
       landing_label: None,
+      network_diag: None,
+      test_run_id: None,
     });
   }
   Ok(ProxyTestResult {
@@ -7189,6 +7208,8 @@ pub async fn test_proxy_node_for_target(
     relay_ip: None,
     relay_location: None,
     landing_label: None,
+    network_diag: None,
+    test_run_id: None,
   })
 }
 
@@ -8035,9 +8056,9 @@ Set-Cookie: hostonly=2; Expires=Wed, 15-Nov-23 00:13:20 GMT; Path=/";
 
   #[test]
   fn proxy_latency_probe_urls_start_with_http_generate_204() {
-    assert_eq!(PROXY_LATENCY_PROBE_URLS[0], "http://www.gstatic.com/generate_204");
-    assert_eq!(PROXY_LATENCY_PROBE_URLS[1], "http://cp.cloudflare.com/generate_204");
-    assert_eq!(PROXY_LATENCY_PROBE_URLS[2], "http://connectivitycheck.gstatic.com/generate_204");
+    assert_eq!(PROXY_LATENCY_PROBE_URL, "http://www.gstatic.com/generate_204");
+    assert_eq!(PROXY_LATENCY_PROBE_URLS.len(), 1);
+    assert_eq!(PROXY_LATENCY_PROBE_URLS[0], PROXY_LATENCY_PROBE_URL);
   }
 
   #[test]
@@ -8276,17 +8297,56 @@ struct PuritySignal {
 }
 
 pub async fn probe_ip_purity(raw_ip: &str) -> Option<IpPurityReport> {
+  probe_ip_purity_with_proxy(raw_ip, None, false).await
+}
+
+pub async fn probe_ip_purity_with_proxy(
+  raw_ip: &str,
+  raw_proxy: Option<&str>,
+  skip_system_proxy: bool,
+) -> Option<IpPurityReport> {
   let ip = parse_valid_exit_ip(raw_ip)?;
   if let Some(cached) = lookup_cached_ip_purity(&ip) {
     return Some(cached);
   }
+  if let Some(proxy_raw) = raw_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Ok(Some(proxy_url)) = parse_account_proxy(proxy_raw) {
+      let effective = if skip_system_proxy {
+        crate::proxy_bridge::resolve_local_http_proxy_direct(&proxy_url).ok()
+      } else {
+        crate::proxy_bridge::resolve_local_http_proxy(&proxy_url).ok()
+      };
+      if let Some(eff_url) = effective {
+        if let Ok(proxy) = reqwest::Proxy::all(eff_url.as_str()) {
+          if let Ok(client) = new_reqwest_client_builder()
+            .user_agent("curl/8.7.1")
+            .no_proxy()
+            .proxy(proxy)
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .timeout(std::time::Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+          {
+            if let Some(report) = probe_ip_purity_with_client(&ip, &client).await {
+              return Some(report);
+            }
+          }
+        }
+      }
+    }
+  }
   let client = new_reqwest_client_builder()
     .user_agent("curl/8.7.1")
-    .connect_timeout(std::time::Duration::from_secs(5))
-    .timeout(std::time::Duration::from_secs(7))
+    .connect_timeout(std::time::Duration::from_secs(4))
+    .timeout(std::time::Duration::from_secs(6))
     .redirect(reqwest::redirect::Policy::none())
     .build()
     .ok()?;
+  probe_ip_purity_with_client(&ip, &client).await
+}
+
+async fn probe_ip_purity_with_client(ip: &str, client: &reqwest::Client) -> Option<IpPurityReport> {
+  let ip = ip.to_string();
 
   let mut set: tokio::task::JoinSet<Option<PuritySignal>> = tokio::task::JoinSet::new();
 

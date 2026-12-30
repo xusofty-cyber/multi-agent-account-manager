@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "0.9.18"
+version = "0.9.19"
 edition = "2021"
 rust-version = "1.85"
 homepage = "https://diehao.ldjx7.qzz.io"
@@ -76,7 +76,7 @@ gtk = "0.18"
 [target.'cfg(windows)'.dependencies]
 tauri-runtime = "=2.12.3"
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Variant", "Win32_System_Ole"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Variant", "Win32_System_Ole", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis"] }
 wry = { version = "=0.57.2", default-features = false }
 
 [profile.release]

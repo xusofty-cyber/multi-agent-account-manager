@@ -6315,6 +6315,13 @@ fn muse_awaiting_expected_media(state: &MuseStreamState) -> bool {
     return !muse_state_has_expected_media(state);
   }
   if let Some(inferred) = muse_inferred_async_media_kind(state) {
+    if state.saw_message_done
+      && state.active_subagent_count == 0
+      && !is_muse_waiting_activity(&state.last_activity_code)
+      && state.last_meaningful_event_at.elapsed() >= Duration::from_secs(12)
+    {
+      return false;
+    }
     return !muse_state_has_media_kind(state, inferred);
   }
   false
@@ -6463,6 +6470,49 @@ pub fn classify_muse_video_limit(text: &str) -> Option<MuseVideoLimitKind> {
     return Some(MuseVideoLimitKind::Region);
   }
   None
+}
+
+pub fn is_likely_muse_video_prompt(prompt: &str) -> bool {
+  let trimmed = prompt.trim();
+  if trimmed.is_empty() {
+    return false;
+  }
+  const ZH_KEYWORDS: &[&str] = &[
+    "生成视频",
+    "制作视频",
+    "做个视频",
+    "做一个视频",
+    "做一段视频",
+    "生成一段视频",
+    "视频生成",
+    "转视频",
+    "图生视频",
+    "文生视频",
+    "出视频",
+    "拍一段视频",
+    "生成短视频",
+    "生成动画视频",
+    "视频镜头",
+  ];
+  if ZH_KEYWORDS.iter().any(|kw| trimmed.contains(kw)) {
+    return true;
+  }
+  let low = trimmed.to_ascii_lowercase();
+  const EN_KEYWORDS: &[&str] = &[
+    "generate a video",
+    "generate video",
+    "make a video",
+    "create a video",
+    "video generation",
+    "text to video",
+    "image to video",
+    "text-to-video",
+    "image-to-video",
+    "img2vid",
+    "t2v",
+    "i2v",
+  ];
+  EN_KEYWORDS.iter().any(|kw| low.contains(kw))
 }
 
 pub(crate) fn muse_text_promises_async_media(text: &str) -> bool {

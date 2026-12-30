@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-verify-pickle-phone-code"
+description = "Enables the verify_pickle_phone_code command without any pre-configured scope."
+commands.allow = ["verify_pickle_phone_code"]
+
+[[permission]]
+identifier = "deny-verify-pickle-phone-code"
+description = "Denies the verify_pickle_phone_code command without any pre-configured scope."
+commands.deny = ["verify_pickle_phone_code"]

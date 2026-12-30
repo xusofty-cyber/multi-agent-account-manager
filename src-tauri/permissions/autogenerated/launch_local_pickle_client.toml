@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-launch-local-pickle-client"
+description = "Enables the launch_local_pickle_client command without any pre-configured scope."
+commands.allow = ["launch_local_pickle_client"]
+
+[[permission]]
+identifier = "deny-launch-local-pickle-client"
+description = "Denies the launch_local_pickle_client command without any pre-configured scope."
+commands.deny = ["launch_local_pickle_client"]

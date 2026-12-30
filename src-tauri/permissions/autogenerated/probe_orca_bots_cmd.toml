@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-probe-orca-bots-cmd"
+description = "Enables the probe_orca_bots_cmd command without any pre-configured scope."
+commands.allow = ["probe_orca_bots_cmd"]
+
+[[permission]]
+identifier = "deny-probe-orca-bots-cmd"
+description = "Denies the probe_orca_bots_cmd command without any pre-configured scope."
+commands.deny = ["probe_orca_bots_cmd"]

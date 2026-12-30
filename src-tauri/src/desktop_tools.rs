@@ -1243,6 +1243,12 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
         | "id_ed25519"
         | "id_ecdsa"
         | "id_dsa"
+        | ".vault_key"
+        | "cookie_vault.enc"
+        | "cookie_vault.json"
+        | "accounts.json"
+        | "workspace_guard_rules.json"
+        | "workspace_audit.jsonl"
         | ".netrc"
         | ".npmrc"
         | ".pypirc"
@@ -3313,6 +3319,11 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     if is_emergency_stopped() {
       return Err("已触发急停，中止执行".to_string());
     }
+    crate::workspace_guard::enforce_tool_path_guard(
+      name,
+      args,
+      caller.unwrap_or("desktop_assistant"),
+    )?;
     if !needs_global_queue(name, settings) {
       return run_desktop_tool_inner(name, args, settings).await;
     }

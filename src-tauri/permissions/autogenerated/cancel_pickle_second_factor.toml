@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cancel-pickle-second-factor"
+description = "Enables the cancel_pickle_second_factor command without any pre-configured scope."
+commands.allow = ["cancel_pickle_second_factor"]
+
+[[permission]]
+identifier = "deny-cancel-pickle-second-factor"
+description = "Denies the cancel_pickle_second_factor command without any pre-configured scope."
+commands.deny = ["cancel_pickle_second_factor"]

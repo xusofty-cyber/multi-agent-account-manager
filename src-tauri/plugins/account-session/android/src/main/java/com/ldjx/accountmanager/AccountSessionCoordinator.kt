@@ -217,6 +217,29 @@ object AccountSessionCoordinator {
         }
     }
 
+    private val EMBEDDED_WIDGET_HOSTS = listOf(
+        "challenges.cloudflare.com",
+        "hcaptcha.com",
+        "recaptcha.net",
+        "gstatic.com",
+        "stripe.com",
+        "js.stripe.com",
+        "metaaivm.com",
+        "novnc.com",
+        "livekit.cloud",
+        "browserbase.com",
+        "e2b.dev",
+        "e2b.app",
+        "daytona.io",
+    )
+
+    fun isEmbeddedWidgetHost(uri: Uri?): Boolean {
+        val host = uri?.host?.lowercase() ?: return false
+        return EMBEDDED_WIDGET_HOSTS.any { clean ->
+            host == clean || host.endsWith(".$clean")
+        }
+    }
+
     fun hostMatchesAllowed(uri: Uri?, allowedHosts: List<String>): Boolean {
         if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) {
             return false
@@ -225,10 +248,14 @@ object AccountSessionCoordinator {
         if (allowedHosts.any { it == "*" }) {
             return true
         }
-        return allowedHosts.any { allowed ->
-            val clean = allowed.lowercase()
-            host == clean || host.endsWith(".$clean")
+        if (allowedHosts.any { allowed ->
+                val clean = allowed.lowercase()
+                host == clean || host.endsWith(".$clean")
+            }
+        ) {
+            return true
         }
+        return !isGoogleOAuthHost(uri) && isEmbeddedWidgetHost(uri)
     }
 
     fun isGoogleOAuthHost(uri: Uri?): Boolean {

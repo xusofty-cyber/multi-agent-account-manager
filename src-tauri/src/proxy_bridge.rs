@@ -2481,4 +2481,20 @@ mod tests {
     remote.read_exact(&mut pong).await.unwrap();
     assert_eq!(&pong, b"PONG");
   }
+
+  #[test]
+  fn resolve_local_http_proxy_direct_bridges_public_http_and_socks5() {
+    let http_pub = url::Url::parse("http://203.0.113.20:8080").unwrap();
+    let socks_pub = url::Url::parse("socks5://203.0.113.21:1080").unwrap();
+    assert!(needs_local_bridge(&http_pub, true));
+    assert!(needs_local_bridge(&socks_pub, true));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let b_http = resolve_local_http_proxy_direct(&http_pub).unwrap();
+    let b_socks = resolve_local_http_proxy_direct(&socks_pub).unwrap();
+    assert_eq!(b_http.host_str(), Some("127.0.0.1"));
+    assert_eq!(b_socks.host_str(), Some("127.0.0.1"));
+    assert_ne!(b_http.as_str(), http_pub.as_str());
+    assert_ne!(b_socks.as_str(), socks_pub.as_str());
+  }
 }

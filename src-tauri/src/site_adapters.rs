@@ -255,6 +255,94 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       async_agent: true,
     },
     SiteAdapterConfig {
+      id: "deepseek".to_string(),
+      name: "DeepSeek".to_string(),
+      host_patterns: svec(&["chat.deepseek.com", "*.deepseek.com"]),
+      composer_selectors: svec(&[
+        "textarea#chat-input",
+        "textarea[placeholder*=\"DeepSeek\" i]",
+        "textarea[placeholder*=\"消息\"]",
+        "textarea",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"发送\"]",
+        "div[role=\"button\"][aria-disabled]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button[aria-label*=\"中止\"]",
+        "div[role=\"button\"][aria-label*=\"停止\"]",
+        "div[role=\"button\"][aria-label*=\"Stop\" i]",
+        "[class*=\"stop-icon\" i]",
+      ]),
+      message_list_selectors: svec(&["[class*=\"chat-message\" i]", "main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        ".ds-markdown",
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: svec(&["button[aria-label*=\"新对话\"]", "button[aria-label*=\"New chat\" i]"]),
+      new_chat_url: Some("https://chat.deepseek.com/".to_string()),
+      thread_url_patterns: svec(&["/a/chat/s/"]),
+      transient_status_words: svec(&[
+        "深度思考",
+        "思考中",
+        "正在思考",
+        "已深度思考",
+        "联网搜索",
+        "正在搜索",
+        "Thinking",
+        "Searching",
+      ]),
+      chat_api_patterns: svec(&["/api/v0/chat/completion", "/api/v0/chat/"]),
+      prefer_enter_submit: true,
+      async_agent: false,
+    },
+    SiteAdapterConfig {
+      id: "grok".to_string(),
+      name: "Grok".to_string(),
+      host_patterns: svec(&["grok.com", "*.grok.com", "x.com", "*.x.com"]),
+      composer_selectors: svec(&[
+        "textarea",
+        "[contenteditable=\"true\"]",
+        "[role=\"textbox\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"Submit\" i]",
+        "button[aria-label*=\"发送\"]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button[data-testid*=\"stop\" i]",
+        "[aria-busy=\"true\"]",
+      ]),
+      message_list_selectors: svec(&["main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+        ".message-bubble",
+      ]),
+      new_chat_selectors: svec(&["button[aria-label*=\"New chat\" i]", "button[aria-label*=\"新对话\"]"]),
+      new_chat_url: None,
+      thread_url_patterns: svec(&["/c/", "/chat/", "/i/grok", "/i/chat"]),
+      transient_status_words: svec(&["Thinking", "Searching", "思考中", "正在搜索", "DeepSearch"]),
+      chat_api_patterns: svec(&[
+        "/rest/app-chat/conversations",
+        "/i/api/2/grok",
+        "/conversations/",
+      ]),
+      prefer_enter_submit: true,
+      async_agent: false,
+    },
+    SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
       host_patterns: svec(&["*"]),
@@ -673,6 +761,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
       }
       if (typeof obj.completion === 'string') return obj.completion;
       if (typeof obj.delta === 'string') return obj.delta;
+      if (typeof obj.v === 'string' && (!obj.p || !/thinking|reasoning/i.test(String(obj.p)))) return obj.v;
       if (typeof obj.text === 'string' && !obj.role) return obj.text;
       if (typeof obj.answer === 'string') return obj.answer;
       if (typeof obj.reply === 'string') return obj.reply;

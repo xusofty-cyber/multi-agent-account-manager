@@ -28,7 +28,7 @@ const HATCH_API_ORIGIN: &str = "https://hatch-api.meta.ai";
 const HATCH_API_VERSION: &str = "1.0.0";
 /// 7.19 官方桌面端 UA 前缀（`Muse.Root`/`Muse.Auth` 中的 `HatchWindows/`）。
 const HATCH_NATIVE_UA: &str = "HatchWindows/7.19.0.0";
-const MAX_CONCURRENT_RELOGINS: usize = 3;
+const MAX_CONCURRENT_RELOGINS: usize = 1;
 
 #[derive(Debug, Clone, Copy)]
 struct BrowserProfile {
@@ -624,12 +624,45 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
   era * 146097 + doe as i64 - 719468
 }
 
-/// Parse RFC 1123 / RFC 850 HTTP `Expires` date string (e.g. `Wed, 21 Oct 2027 07:28:00 GMT`) into Unix seconds.
+fn parse_tz_offset_secs(raw_tz: &str) -> Option<i64> {
+  let tz = raw_tz.trim();
+  if tz.is_empty() || tz.eq_ignore_ascii_case("gmt") || tz.eq_ignore_ascii_case("utc") || tz.eq_ignore_ascii_case("z") {
+    return Some(0);
+  }
+  let (sign, rest) = if let Some(r) = tz.strip_prefix('+') {
+    (1i64, r.trim())
+  } else if let Some(r) = tz.strip_prefix('-') {
+    (-1i64, r.trim())
+  } else {
+    return None;
+  };
+  let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+  match digits.len() {
+    2 => {
+      let h: i64 = digits.parse().ok()?;
+      Some(sign * h * 3600)
+    }
+    4 => {
+      let h: i64 = digits[0..2].parse().ok()?;
+      let m: i64 = digits[2..4].parse().ok()?;
+      Some(sign * (h * 3600 + m * 60))
+    }
+    _ => None,
+  }
+}
+
+/// Parse RFC 1123 / RFC 850 / RFC 2822 date string (e.g. `Wed, 21 Oct 2027 07:28:00 GMT` or `... +0800`) into Unix seconds.
 pub fn parse_http_date_to_unix(raw: &str) -> Option<i64> {
   let cleaned = raw
     .split_once(',')
     .map(|(_, rest)| rest.trim())
     .unwrap_or_else(|| raw.trim());
+  let ws_tokens: Vec<&str> = cleaned.split_whitespace().collect();
+  let tz_offset_secs = ws_tokens
+    .iter()
+    .rev()
+    .find_map(|tok| parse_tz_offset_secs(tok))
+    .unwrap_or(0);
   let tokens: Vec<&str> = cleaned
     .split(|c: char| c.is_whitespace() || c == '-')
     .filter(|s| !s.is_empty())
@@ -668,7 +701,7 @@ pub fn parse_http_date_to_unix(raw: &str) -> Option<i64> {
     return None;
   }
   let days = days_from_civil(year, month, day);
-  Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+  Some(days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs)
 }
 
 /// Parse mail API timestamps (Unix sec/ms, ISO-8601 with Z or ±HH:MM, or RFC 2822) into Unix seconds.
@@ -702,16 +735,11 @@ pub fn parse_mail_timestamp_value(v: &Value) -> Option<i64> {
     let sec: i64 = raw[17..19].parse().ok()?;
     if (1..=12).contains(&month) && (1..=31).contains(&day) && (0..=23).contains(&hour) && (0..=59).contains(&min) && (0..=60).contains(&sec) {
       let mut base = days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec;
-      // Check timezone suffix after seconds/fractional seconds
+      // Check timezone suffix after seconds/fractional seconds (supports +08:00, +0800, -05:00, Z)
       let rest = &raw[19..];
       if let Some(tz_pos) = rest.find(['+', '-']) {
-        let sign = if rest.as_bytes()[tz_pos] == b'-' { -1i64 } else { 1i64 };
-        let tz = rest[tz_pos + 1..].trim();
-        let tz_parts: Vec<&str> = tz.split(':').collect();
-        if tz_parts.len() == 2 {
-          if let (Ok(th), Ok(tm)) = (tz_parts[0].parse::<i64>(), tz_parts[1].parse::<i64>()) {
-            base -= sign * (th * 3600 + tm * 60);
-          }
+        if let Some(tz_secs) = parse_tz_offset_secs(&rest[tz_pos..]) {
+          base -= tz_secs;
         }
       }
       return Some(base);
@@ -724,8 +752,14 @@ fn extract_item_timestamp_unix(obj: &Value) -> Option<i64> {
   for key in [
     "receivedAt",
     "received_at",
+    "sentAt",
+    "sent_at",
     "createdAt",
     "created_at",
+    "updatedAt",
+    "updated_at",
+    "mailTime",
+    "receiveTime",
     "date",
     "timestamp",
     "time",
@@ -1522,6 +1556,7 @@ impl UlifeMailClient {
           .and_then(|v| v.as_array())
           .or_else(|| data.as_array());
         if let Some(arr) = items {
+          let mut candidates: Vec<(&Value, String, Option<i64>)> = Vec::new();
           for it in arr {
             let Some(uid) = it
               .get("uid")
@@ -1537,14 +1572,20 @@ impl UlifeMailClient {
             if uid.is_empty() || checked.contains(&uid) {
               continue;
             }
+            let item_ts = extract_item_timestamp_unix(it);
             if min_received_unix > 0 {
-              if let Some(item_ts) = extract_item_timestamp_unix(it) {
-                if item_ts < min_received_unix {
+              if let Some(ts) = item_ts {
+                if ts < min_received_unix {
                   checked.insert(uid);
                   continue;
                 }
               }
             }
+            candidates.push((it, uid, item_ts));
+          }
+          // Prefer newest email first so stale items never shadow fresh OTPs
+          candidates.sort_by(|a, b| b.2.unwrap_or(0).cmp(&a.2.unwrap_or(0)));
+          for (it, uid, _item_ts) in candidates {
             let subj = it.get("subject").and_then(|v| v.as_str()).unwrap_or("");
             let frm = it.get("from").and_then(|v| v.as_str()).unwrap_or("");
             let combined_meta = format!("{subj} {frm}").to_ascii_lowercase();
@@ -1990,7 +2031,7 @@ async fn relogin_via_hatch_native(
   // 2. 先快照邮箱 UID 与请求时间戳，再 send_otp
   let mail_channel = mail.resolve_channel(email).await;
   let mut checked_uids = mail.snapshot_uids(email, &mail_channel).await;
-  let otp_requested_at = (now_unix_secs() as i64).saturating_sub(5);
+  let otp_requested_at = (now_unix_secs() as i64).saturating_sub(2);
   let send_body = serde_json::to_vec(&json!({
     "contact_point": email,
     "region": region,
@@ -2260,7 +2301,7 @@ async fn relogin_via_legacy_native(
   // 3. Resolve mailbox channel, snapshot UIDs & request timestamp, then send OTP
   let mail_channel = mail.resolve_channel(email).await;
   let mut checked_uids = mail.snapshot_uids(email, &mail_channel).await;
-  let otp_requested_at = (now_unix_secs() as i64).saturating_sub(5);
+  let otp_requested_at = (now_unix_secs() as i64).saturating_sub(2);
   let send_body = serde_json::to_vec(&json!({
     "contact_point": email,
     "region": region,
@@ -2559,6 +2600,19 @@ pub async fn relogin_muse_via_protocol(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn mail_timestamp_handles_rfc2822_and_iso_offsets() {
+    let gmt = parse_mail_timestamp_value(&json!("Tue, 29 Dec 2026 05:20:00 GMT")).unwrap();
+    let cst_rfc = parse_mail_timestamp_value(&json!("Tue, 29 Dec 2026 13:20:00 +0800")).unwrap();
+    let cst_iso_compact = parse_mail_timestamp_value(&json!("2026-12-29T13:20:00+0800")).unwrap();
+    let cst_iso_space = parse_mail_timestamp_value(&json!("2026-12-29 13:20:00 +08:00")).unwrap();
+    let est_rfc = parse_mail_timestamp_value(&json!("Tue, 29 Dec 2026 00:20:00 -0500")).unwrap();
+    assert_eq!(gmt, cst_rfc);
+    assert_eq!(gmt, cst_iso_compact);
+    assert_eq!(gmt, cst_iso_space);
+    assert_eq!(gmt, est_rfc);
+  }
 
   #[test]
   fn extract_otp_prefers_context_and_skips_years() {

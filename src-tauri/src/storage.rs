@@ -984,6 +984,8 @@ pub struct SubscriptionNode {
   pub outbound: serde_json::Value,
   #[serde(default = "default_sub_node_enabled")]
   pub enabled: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub dns_servers: Vec<String>,
 }
 
 fn default_proxy_pool_bypass_tun() -> bool {
@@ -1151,6 +1153,7 @@ pub enum GroupReplyStatus {
   Queued,
   Sending,
   Streaming,
+  Reconciling,
   WaitingApproval,
   #[default]
   Done,
@@ -3343,10 +3346,14 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
             .get("task")
             .and_then(|value| serde_json::from_value::<Box<GroupReplyTask>>(value.clone()).ok());
           let status = match raw_status {
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming => {
+            GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::Reconciling => {
               dirty = true;
               if let Some(task) = task.as_mut() {
-                task.submission_unconfirmed |= raw_status == GroupReplyStatus::Streaming;
+                task.submission_unconfirmed |=
+                  matches!(raw_status, GroupReplyStatus::Streaming | GroupReplyStatus::Reconciling);
                 error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
                 GroupReplyStatus::Error
               } else if content.trim().is_empty() {

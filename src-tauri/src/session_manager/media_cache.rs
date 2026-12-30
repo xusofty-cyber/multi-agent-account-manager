@@ -3067,12 +3067,65 @@ impl SessionManager {
       let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
         return;
       };
-      m.media = media;
+      m.media = merge_group_media_items(std::mem::take(&mut m.media), media);
+      let patched = m.clone();
       if let Err(error) = locked.persist_message(msg_id) {
         locked.notice = Some(error);
       }
-      Self::snapshot_from_locked(&locked)
+      let push_cfg = locked.store.settings.webdav.clone();
+      let app_data_dir = locked.app_data_dir.clone();
+      (patched, push_cfg, app_data_dir)
     };
-    self.emit_snapshot(app, &snap);
+    let (patched_msg, push_cfg, app_data_dir) = snap;
+    Self::emit_group_message_patch(app, group_id, &patched_msg);
+    Self::spawn_self_hosted_event_push_with_media(
+      app,
+      &push_cfg,
+      &self.self_hosted_rt,
+      Some(app_data_dir),
+      "group_message_upsert",
+      format!("{group_id}:{msg_id}"),
+      crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
+        group_id: group_id.to_string(),
+        message: Self::sanitize_sync_message_for_event(&patched_msg),
+      },
+    );
   }
+}
+
+fn merge_group_media_items(
+  mut existing: Vec<crate::storage::GroupMediaAttachment>,
+  incoming: Vec<crate::storage::GroupMediaAttachment>,
+) -> Vec<crate::storage::GroupMediaAttachment> {
+  for item in incoming {
+    if let Some(found) = existing.iter_mut().find(|cur| {
+      cur
+        .local_path
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && Some(p) == item.local_path.as_deref())
+        || (!cur.url.is_empty() && cur.url == item.url)
+        || cur
+          .sync_blob_sha256
+          .as_deref()
+          .is_some_and(|s| !s.is_empty() && Some(s) == item.sync_blob_sha256.as_deref())
+    }) {
+      if found.local_path.as_deref().is_none_or(str::is_empty)
+        && item.local_path.as_deref().is_some_and(|p| !p.is_empty())
+      {
+        found.local_path = item.local_path;
+      }
+      if found.url.is_empty() && !item.url.is_empty() {
+        found.url = item.url;
+      }
+      if found.sync_blob_sha256.is_none() && item.sync_blob_sha256.is_some() {
+        found.sync_blob_sha256 = item.sync_blob_sha256;
+      }
+      if found.name.is_none() && item.name.is_some() {
+        found.name = item.name;
+      }
+    } else {
+      existing.push(item);
+    }
+  }
+  existing
 }

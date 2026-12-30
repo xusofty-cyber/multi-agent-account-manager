@@ -89,7 +89,7 @@ fn cache_start(messages: &[GroupChatMessage], limit: usize) -> usize {
   }
   for (position, message) in messages.iter().enumerate() {
     if matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending
-      | GroupReplyStatus::Streaming | GroupReplyStatus::WaitingApproval)
+      | GroupReplyStatus::Streaming | GroupReplyStatus::Reconciling | GroupReplyStatus::WaitingApproval)
       || message.task.as_ref().is_some_and(|task| task.submission_unconfirmed)
     {
       let parent = message.task.as_ref().and_then(|task| {
@@ -412,10 +412,11 @@ fn recover_interrupted(store: &mut AccountsStoreFile) -> bool {
     chat.messages.iter_mut().chain(chat.archived_topics.iter_mut().flat_map(|topic| &mut topic.messages))
   });
   for message in groups.chain(direct) {
-    if matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming) {
+    if matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming | GroupReplyStatus::Reconciling) {
       changed = true;
       if let Some(task) = &mut message.task {
-        task.submission_unconfirmed |= message.status == GroupReplyStatus::Streaming;
+        task.submission_unconfirmed |=
+          matches!(message.status, GroupReplyStatus::Streaming | GroupReplyStatus::Reconciling);
       }
       if message.task.is_some() || message.content.trim().is_empty() {
         message.status = GroupReplyStatus::Error;
@@ -718,6 +719,44 @@ impl AccountStorage {
       *messages = history;
     }
     Ok(())
+  }
+
+  pub fn search_group_messages(
+    &self,
+    group_id: &str,
+    query: &str,
+    limit: usize,
+  ) -> Result<Vec<GroupChatMessage>, String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || limit == 0 {
+      return Ok(Vec::new());
+    }
+    let Some(database) = &self.database else {
+      return Ok(Vec::new());
+    };
+    let database = database.lock().map_err(|_| "数据库状态异常".to_string())?;
+    let owner = format!("group:{group_id}");
+    let mut statement = database
+      .connection
+      .prepare_cached("SELECT payload FROM messages WHERE owner=?1 ORDER BY position DESC")
+      .map_err(|e| format!("查询群聊历史失败: {e}"))?;
+    let rows = statement
+      .query_map(params![owner], |row| row.get::<_, String>(0))
+      .map_err(|e| format!("读取群聊历史失败: {e}"))?;
+    let mut hits = Vec::new();
+    for raw in rows {
+      let Ok(payload) = raw else { continue };
+      let Ok(msg) = serde_json::from_str::<GroupChatMessage>(&payload) else {
+        continue;
+      };
+      if msg.content.to_lowercase().contains(&q) || msg.sender_name.to_lowercase().contains(&q) {
+        hits.push(msg);
+        if hits.len() >= limit {
+          break;
+        }
+      }
+    }
+    Ok(hits)
   }
 
   pub fn find_sync_blob_sha256(&self, safe_name: &str) -> Option<String> {

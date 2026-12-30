@@ -415,6 +415,23 @@ export interface IpPurityReport {
   sources: string[];
 }
 
+export type TunBypassStatus =
+  | "no_tun"
+  | "bypassed"
+  | "tun_not_bypassed"
+  | "bypass_fallback"
+  | "unsupported";
+
+export interface NetworkDiag {
+  detectedTunIface?: string;
+  physicalIface?: string;
+  tunBypassStatus: TunBypassStatus | string;
+  systemProxyUrl?: string;
+  dnsMode?: string;
+  nodeEndpoint?: string;
+  warnings?: string[];
+}
+
 export interface ProxyTestResult {
   ok: boolean;
   latencyMs: number;
@@ -430,6 +447,8 @@ export interface ProxyTestResult {
   relayIp?: string;
   relayLocation?: string;
   landingLabel?: string;
+  networkDiag?: NetworkDiag | null;
+  testRunId?: string;
 }
 
 export interface QuotaDetail {
@@ -451,6 +470,7 @@ export interface SubscriptionNode {
   port: number;
   outbound: unknown;
   enabled: boolean;
+  dnsServers?: string[];
 }
 
 export interface ProxyPool {
@@ -545,6 +565,7 @@ export type GroupReplyStatus =
   | "queued"
   | "sending"
   | "streaming"
+  | "reconciling"
   | "waiting_approval"
   | "done"
   | "needs_auth"
@@ -920,6 +941,22 @@ export interface AccountPageError {
   message: string;
 }
 
+export interface PickleSecondFactorChallenge {
+  challengeId: string;
+  method: string;
+  phone: string;
+  totp: boolean;
+  sms: boolean;
+  smsSent: boolean;
+  recoveryCode: boolean;
+  apiBaseUrl: string;
+}
+
+export interface PickleSecondFactorPending {
+  uuid: string;
+  challenge: PickleSecondFactorChallenge;
+}
+
 export interface ManagerSnapshot {
   stateVersion?: number;
   platform: string;
@@ -949,6 +986,7 @@ export interface ManagerSnapshot {
   dotBrowserWaitingUuid?: string | null;
   dotOauthAuthorizeUrl?: string | null;
   geminiBrowserWaitingUuid?: string | null;
+  pickleSecondFactorPending?: PickleSecondFactorPending | null;
   officialRelayUrl?: string | null;
   officialServerUrl?: string | null;
   protocolCaptureEnabled?: boolean;

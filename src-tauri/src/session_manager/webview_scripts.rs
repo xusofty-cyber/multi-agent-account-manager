@@ -3146,8 +3146,12 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
     }
     const displayName = (window.__maamApiName || window.__maamNextFName || '').trim();
-    const videoLimitHit = (location.hostname || '').endsWith('muse.ai') &&
-      /你已达到每周视频生成数量上限|立即升级即可创建更多视频|reached your weekly video generation limit|weekly video generation limit/i.test(getBodyText());
+    let videoLimitReason = '';
+    if ((location.hostname || '').endsWith('muse.ai')) {
+      const m = getBodyText().match(/你已达到每周视频生成数量上限[^。\n]{0,80}|立即升级即可创建更多视频[^。\n]{0,80}|(?:过去|最近|近|滚动)\s*(?:7\s*天|24\s*小时)[^。\n]{0,40}视频[^。\n]{0,30}(?:上限|耗尽|用完|用尽|已满|不足)|当前地区不支持视频生成[^。\n]{0,60}|所在地区不支持视频生成[^。\n]{0,60}|(?:weekly|daily)\s+video\s+generation\s+limit[^.\n]{0,80}|video\s+generation\s+is\s+not\s+available\s+in\s+your\s+(?:country|region)[^.\n]{0,80}/i);
+      if (m) videoLimitReason = m[0].trim();
+    }
+    const videoLimitHit = Boolean(videoLimitReason);
     return JSON.stringify({
       auth: true,
       loggedOut: false,
@@ -3162,10 +3166,11 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       quotaPct: quota.pct,
       quotaDetail: quota.detail || null,
       pendingHotkey,
-      videoLimitHit
+      videoLimitHit,
+      videoLimitReason
     });
   } catch (_) {
-    return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', typed: '', email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey: null });
+    return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', typed: '', email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey: null, videoLimitHit: false, videoLimitReason: '' });
   }
 })()"#;
 
@@ -4998,10 +5003,20 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
     const relevantNet = netEntries.filter((e) => {
       const u = (e.url || '').toLowerCase();
       const patMatch = apiPats.length ? apiPats.some((p) => u.includes(p)) : false;
-      return e.method === 'POST' || e.isStream || patMatch;
+      if (apiPats.length > 0) {
+        return patMatch || e.isStream;
+      }
+      return e.method === 'POST' || e.isStream;
     });
     const poolNet = relevantNet.filter((e) => e.method === 'POST' || e.isStream);
-    const activePostStream = poolNet.some((e) => (e.method === 'POST' || (e.isStream && !isAsyncAgent)) && !e.done && (now - (e.updatedAt || e.startedAt || 0)) < 12000);
+    const activePostStream = poolNet.some((e) => {
+      if (e.done) return false;
+      const idleMs = now - (e.updatedAt || e.startedAt || 0);
+      if (e.isStream) {
+        return idleMs < (isAsyncAgent ? 15000 : 55000);
+      }
+      return e.method === 'POST' && idleMs < 15000;
+    });
     const activePushStream = !isAsyncAgent && Boolean(netState && ((netState.wsLastAt > (job.netStartAt || 0) && now - netState.wsLastAt < 4000) || (netState.esLastAt > (job.netStartAt || 0) && now - netState.esLastAt < 4000)));
     const netGenerating = activePostStream || activePushStream;
 
@@ -5110,6 +5125,30 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
 
     const stableMs = now - (job.lastChangedAt || job.startedAt);
     const elapsedMs = now - job.startedAt;
+    if (!candidateText && !job.lastText && elapsedMs >= 15000 && now - (job.lastScrollAt || 0) >= 6000) {
+      job.lastScrollAt = now;
+      try {
+        const scrollTargets = [searchRoot, document.scrollingElement];
+        for (const t of scrollTargets) {
+          if (t && t.scrollHeight > t.clientHeight + 40) {
+            t.scrollTop = t.scrollHeight;
+          }
+        }
+        if (searchRoot && searchRoot.querySelectorAll) {
+          let scrolled = 0;
+          for (const el of searchRoot.querySelectorAll('div, section, main')) {
+            if (scrolled >= 4) break;
+            if (el.scrollHeight > el.clientHeight + 120) {
+              const ov = getComputedStyle(el).overflowY;
+              if (ov === 'auto' || ov === 'scroll') {
+                el.scrollTop = el.scrollHeight;
+                scrolled += 1;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
     const recentDomMut = Boolean(job.lastDomMutAt && (now - job.lastDomMutAt) < (isAsyncAgent ? 2500 : 1200));
     const effectiveGenerating = isGenerating || recentDomMut;
 
@@ -5303,7 +5342,20 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         ? (elapsedMs >= 95000)
         : (!isGenerating && elapsedMs >= 65000);
     if (timedOut) {
+      let streamFallback = '';
+      if (!stillUnsent) {
+        for (let i = relevantNet.length - 1; i >= 0; i--) {
+          const nt = cleanChrome((relevantNet[i].text || '').trim());
+          if (nt && !isSameAsPrompt(nt) && !isOldBaselineText(nt)) {
+            streamFallback = nt;
+            break;
+          }
+        }
+      }
       cleanupJob();
+      if (streamFallback) {
+        return JSON.stringify({ state: 'done', text: streamFallback, media: [] });
+      }
       const waitedSec = Math.round(elapsedMs / 1000);
       const msg = stillUnsent
         ? '消息已填入但未能自动触发发送，请前往该账号页面检查输入框'
@@ -5312,6 +5364,9 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
           : (!sentIntoDom && !relevantNet.some((e) => e.method === 'POST'))
             ? '未检测到发送请求发出，请检查该账号登录或网络状态后重试'
             : ('发送后未检测到新回复（已等待 ' + waitedSec + ' 秒），可前往查看或手动重试');
+      if (!stillUnsent && (okPost || sentIntoDom)) {
+        return JSON.stringify({ state: 'timeout_reconcile', text: '', error: msg });
+      }
       return JSON.stringify({ state: 'error', text: '', error: msg });
     }
 

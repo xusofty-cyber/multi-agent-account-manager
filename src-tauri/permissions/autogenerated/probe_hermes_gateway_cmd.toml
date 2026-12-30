@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-probe-hermes-gateway-cmd"
+description = "Enables the probe_hermes_gateway_cmd command without any pre-configured scope."
+commands.allow = ["probe_hermes_gateway_cmd"]
+
+[[permission]]
+identifier = "deny-probe-hermes-gateway-cmd"
+description = "Denies the probe_hermes_gateway_cmd command without any pre-configured scope."
+commands.deny = ["probe_hermes_gateway_cmd"]

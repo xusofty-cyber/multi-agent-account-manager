@@ -3046,3 +3046,366 @@
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+
+  #[test]
+  fn cloud_sync_normalize_synced_cookie_specs_sanitizes_and_deduplicates() {
+    let raw = vec![
+      platform::ImportedCookieSpec {
+        name: "bad;name".to_string(),
+        value: "v".to_string(),
+        domain: "example.com".to_string(),
+        path: "/".to_string(),
+        secure: false,
+        http_only: false,
+        same_site: None,
+        max_age_secs: None,
+      },
+      platform::ImportedCookieSpec {
+        name: "bad=name".to_string(),
+        value: "v".to_string(),
+        domain: "example.com".to_string(),
+        path: "/".to_string(),
+        secure: false,
+        http_only: false,
+        same_site: None,
+        max_age_secs: None,
+      },
+      platform::ImportedCookieSpec {
+        name: "bad name".to_string(),
+        value: "v".to_string(),
+        domain: "example.com".to_string(),
+        path: "/".to_string(),
+        secure: false,
+        http_only: false,
+        same_site: None,
+        max_age_secs: None,
+      },
+      platform::ImportedCookieSpec {
+        name: "sid".to_string(),
+        value: "old\r\nvalue\0".to_string(),
+        domain: "EXAMPLE.COM".to_string(),
+        path: "app".to_string(),
+        secure: false,
+        http_only: true,
+        same_site: Some("none".to_string()),
+        max_age_secs: Some(3600),
+      },
+      platform::ImportedCookieSpec {
+        name: "sid".to_string(),
+        value: "new\nval".to_string(),
+        domain: "example.com".to_string(),
+        path: "/".to_string(),
+        secure: false,
+        http_only: true,
+        same_site: Some("NONE".to_string()),
+        max_age_secs: Some(7200),
+      },
+      platform::ImportedCookieSpec {
+        name: "__Secure-tok".to_string(),
+        value: "abc".to_string(),
+        domain: ".example.com".to_string(),
+        path: "/".to_string(),
+        secure: false,
+        http_only: false,
+        same_site: Some("invalid".to_string()),
+        max_age_secs: None,
+      },
+      platform::ImportedCookieSpec {
+        name: "__Host-sess".to_string(),
+        value: "xyz".to_string(),
+        domain: ".Example.COM".to_string(),
+        path: "/sub".to_string(),
+        secure: false,
+        http_only: true,
+        same_site: Some("strict".to_string()),
+        max_age_secs: None,
+      },
+    ];
+
+    let normalized = SessionManager::normalize_synced_cookie_specs(&raw);
+    assert_eq!(normalized.len(), 3);
+
+    let sid = &normalized[0];
+    assert_eq!(sid.name, "sid");
+    assert_eq!(sid.value, "newval");
+    assert_eq!(sid.domain, "example.com");
+    assert_eq!(sid.path, "/");
+    assert!(sid.secure);
+    assert_eq!(sid.same_site.as_deref(), Some("None"));
+    assert_eq!(sid.max_age_secs, Some(7200));
+
+    let sec = &normalized[1];
+    assert_eq!(sec.name, "__Secure-tok");
+    assert!(sec.secure);
+    assert_eq!(sec.same_site, None);
+
+    let host = &normalized[2];
+    assert_eq!(host.name, "__Host-sess");
+    assert_eq!(host.domain, "example.com");
+    assert_eq!(host.path, "/");
+    assert!(host.secure);
+    assert_eq!(host.same_site.as_deref(), Some("Strict"));
+  }
+
+  #[test]
+  fn cloud_sync_deferred_windows_cookies_roundtrip_and_clear() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-deferred-ck-{}", Uuid::new_v4()));
+    let specs = vec![platform::ImportedCookieSpec {
+      name: "session".to_string(),
+      value: "tok123".to_string(),
+      domain: ".example.com".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: Some("Lax".to_string()),
+      max_age_secs: Some(3600),
+    }];
+    SessionManager::save_deferred_windows_cookies(
+      &temp_dir,
+      &specs,
+      &["example.com".to_string()],
+    )
+    .unwrap();
+    let loaded = SessionManager::load_deferred_windows_cookies(&temp_dir).unwrap();
+    assert_eq!(loaded.specs.len(), 1);
+    assert_eq!(loaded.specs[0].name, "session");
+    assert_eq!(loaded.clear_hosts, vec!["example.com"]);
+
+    SessionManager::clear_deferred_windows_cookies(&temp_dir);
+    assert!(SessionManager::load_deferred_windows_cookies(&temp_dir).is_none());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn group_stop_notifier_wakes_subscribers_on_bump() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-stop-watch-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let mut rx = mgr.subscribe_group_stop("grp-1");
+    assert_eq!(*rx.borrow(), 0);
+
+    let next = mgr.bump_group_stop_version("grp-1");
+    assert_eq!(next, 1);
+    tokio::time::timeout(std::time::Duration::from_millis(200), rx.changed())
+      .await
+      .expect("stop subscriber should wake immediately")
+      .unwrap();
+    assert_eq!(*rx.borrow(), 1);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn group_parallel_cutoff_excludes_same_round_sibling_reply() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-parallel-cut-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let m1 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000201".to_string(),
+    };
+    let m2 = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000202".to_string(),
+    };
+    let mut a1 = make_test_account(m1.provider_id.clone(), &m1.uuid, "Muse号");
+    a1.auth_state = AuthState::Authenticated;
+    let mut a2 = make_test_account(m2.provider_id.clone(), &m2.uuid, "Hark号");
+    a2.auth_state = AuthState::Authenticated;
+    let store = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![a1, a2],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: vec![GroupChatRecord {
+        id: "grp-par".to_string(),
+        name: "并行测试".to_string(),
+        members: vec![m1.clone(), m2.clone()],
+        created_at_ms: 1,
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        cross_member_context: true,
+        allow_relay_return: false,
+        max_revisits_per_member: 1,
+        shared_context: String::new(),
+        shared_skills: Vec::new(),
+        member_roles: Vec::new(),
+        thread_bindings: Vec::new(),
+        muse_session_mode: None,
+        relay_templates: Vec::new(),
+        task_cards: Vec::new(),
+        automation: Default::default(),
+        messages: vec![
+          GroupChatMessage {
+            id: "u-1".to_string(),
+            role: "user".to_string(),
+            sender: None,
+            sender_name: "用户".to_string(),
+            content: "比较一下方案".to_string(),
+            created_at_ms: 10,
+            status: GroupReplyStatus::Done,
+            error: None,
+            targets: vec![m1.clone(), m2.clone()],
+            stage_label: None,
+            hop_depth: 0,
+            reply_to_id: None,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            note_actions: Vec::new(),
+            pending_approval: None,
+            task: None,
+            remote_id: None,
+          },
+          GroupChatMessage {
+            id: "a-1".to_string(),
+            role: "assistant".to_string(),
+            sender: Some(m1.clone()),
+            sender_name: "Muse号".to_string(),
+            content: "SECRET_SIBLING_REPLY_999".to_string(),
+            created_at_ms: 11,
+            status: GroupReplyStatus::Done,
+            error: None,
+            targets: Vec::new(),
+            stage_label: None,
+            hop_depth: 0,
+            reply_to_id: None,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            note_actions: Vec::new(),
+            pending_approval: None,
+            task: None,
+            remote_id: None,
+          },
+          GroupChatMessage {
+            id: "a-2".to_string(),
+            role: "assistant".to_string(),
+            sender: Some(m2.clone()),
+            sender_name: "Hark号".to_string(),
+            content: String::new(),
+            created_at_ms: 12,
+            status: GroupReplyStatus::Queued,
+            error: None,
+            targets: Vec::new(),
+            stage_label: None,
+            hop_depth: 0,
+            reply_to_id: None,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            note_actions: Vec::new(),
+            pending_approval: None,
+            task: None,
+            remote_id: None,
+          },
+        ],
+      }],
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&temp_dir.join("accounts.json"), &store).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let prompt_res = mgr
+      .build_turn_prompt_for_member("grp-par", &m2, 0, "a-2", "u-1", "比较一下方案", None, 0)
+      .await
+      .expect("should build prompt");
+    assert!(
+      !prompt_res.2.contains("SECRET_SIBLING_REPLY_999"),
+      "parallel sibling reply must not leak into slower member: {}",
+      prompt_res.2
+    );
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn group_reconciling_sanitizes_and_search_covers_cold_and_hot() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-grp-search-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let m1 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000301".to_string(),
+    };
+    let mut a1 = make_test_account(m1.provider_id.clone(), &m1.uuid, "Muse号");
+    a1.auth_state = AuthState::Authenticated;
+    let mut msgs = Vec::new();
+    for i in 0..135usize {
+      let content = if i == 2 {
+        "COLD_NEEDLE_777 历史消息".to_string()
+      } else if i == 133 {
+        "HOT_NEEDLE_777 热消息".to_string()
+      } else {
+        format!("普通消息 {i}")
+      };
+      msgs.push(GroupChatMessage {
+        id: format!("m-{i}"),
+        role: if i % 2 == 0 { "user".to_string() } else { "assistant".to_string() },
+        sender: (i % 2 == 1).then(|| m1.clone()),
+        sender_name: if i % 2 == 0 { "用户".to_string() } else { "Muse号".to_string() },
+        content,
+        created_at_ms: 1000 + i as u64,
+        status: if i == 134 { GroupReplyStatus::Reconciling } else { GroupReplyStatus::Done },
+        error: None,
+        targets: Vec::new(),
+        stage_label: None,
+        hop_depth: 0,
+        reply_to_id: None,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        note_actions: Vec::new(),
+        pending_approval: None,
+        task: None,
+        remote_id: None,
+      });
+    }
+    let sanitized = SessionManager::sanitize_sync_message_for_event(&msgs[134]);
+    assert_eq!(sanitized.status, GroupReplyStatus::Streaming);
+
+    let store = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![a1],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: vec![GroupChatRecord {
+        id: "grp-search".to_string(),
+        name: "搜索测试".to_string(),
+        members: vec![m1],
+        created_at_ms: 1,
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        cross_member_context: true,
+        allow_relay_return: false,
+        max_revisits_per_member: 1,
+        shared_context: String::new(),
+        shared_skills: Vec::new(),
+        member_roles: Vec::new(),
+        thread_bindings: Vec::new(),
+        muse_session_mode: None,
+        relay_templates: Vec::new(),
+        task_cards: Vec::new(),
+        automation: Default::default(),
+        messages: msgs,
+      }],
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&temp_dir.join("accounts.json"), &store).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let hits = mgr
+      .search_group_messages("grp-search".to_string(), "NEEDLE_777".to_string(), Some(20))
+      .await
+      .unwrap();
+    let ids: Vec<&str> = hits.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["m-133", "m-2"]);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }

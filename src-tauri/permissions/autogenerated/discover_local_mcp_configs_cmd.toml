@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-discover-local-mcp-configs-cmd"
+description = "Enables the discover_local_mcp_configs_cmd command without any pre-configured scope."
+commands.allow = ["discover_local_mcp_configs_cmd"]
+
+[[permission]]
+identifier = "deny-discover-local-mcp-configs-cmd"
+description = "Denies the discover_local_mcp_configs_cmd command without any pre-configured scope."
+commands.deny = ["discover_local_mcp_configs_cmd"]

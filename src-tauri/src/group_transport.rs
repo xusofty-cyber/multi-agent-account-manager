@@ -99,6 +99,66 @@ pub fn normalize_external_agent_input(
       })
     }
     ExternalAgentKind::LocalCli => {
+      let clean_preset = provider_preset.trim().to_ascii_lowercase();
+      if clean_preset == "hermes" {
+        let norm_url = crate::protocol_hermes::normalize_hermes_base_url(base_url)?;
+        let clean_model: String = model.trim().chars().take(120).collect();
+        let clean_workdir = workdir
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(|s| s.chars().take(260).collect());
+        return Ok(ExternalAgentRecord {
+          id: clean_id,
+          kind,
+          name: clean_name,
+          base_url: norm_url,
+          api_key: api_key.trim().chars().take(512).collect(),
+          model: clean_model,
+          command: "hermes-http".to_string(),
+          args: Vec::new(),
+          workdir: clean_workdir,
+          created_at_ms: created_at_ms.unwrap_or_else(now_ms),
+          provider_preset: "hermes".to_string(),
+          supports_vision,
+          enable_computer_use,
+          host_device_id: None,
+          host_device_name: None,
+          avatar_url: clean_avatar_url,
+        });
+      }
+      if clean_preset == "orca" {
+        let clean_cmd = if command.trim().is_empty() {
+          "orca".to_string()
+        } else {
+          command.trim().chars().take(260).collect()
+        };
+        let clean_bot: String = model.trim().chars().take(120).collect();
+        if clean_bot.is_empty() {
+          return Err("请填写 Orca Bot 名称".to_string());
+        }
+        let clean_workdir = workdir
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(|s| s.chars().take(260).collect());
+        return Ok(ExternalAgentRecord {
+          id: clean_id,
+          kind,
+          name: clean_name,
+          base_url: String::new(),
+          api_key: String::new(),
+          model: clean_bot,
+          command: clean_cmd,
+          args: Vec::new(),
+          workdir: clean_workdir,
+          created_at_ms: created_at_ms.unwrap_or_else(now_ms),
+          provider_preset: "orca".to_string(),
+          supports_vision,
+          enable_computer_use,
+          host_device_id: None,
+          host_device_name: None,
+          avatar_url: clean_avatar_url,
+        });
+      }
       let clean_cmd = command.trim();
       if clean_cmd.is_empty() {
         return Err("CLI 命令不能为空（例如 claude 或 codex）".to_string());
@@ -483,6 +543,52 @@ pub async fn execute_openai_api_turn_with_attachments<F>(
   system_prompt: &str,
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_openai_api_turn_with_attachments_cancellable(
+    agent,
+    system_prompt,
+    user_prompt,
+    attachments,
+    None,
+    on_progress,
+  )
+  .await
+}
+
+pub async fn execute_openai_api_turn_with_attachments_cancellable<F>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  stop_rx: Option<tokio::sync::watch::Receiver<u64>>,
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_openai_api_turn_with_history_cancellable(
+    agent,
+    system_prompt,
+    &[],
+    user_prompt,
+    attachments,
+    stop_rx,
+    on_progress,
+  )
+  .await
+}
+
+pub async fn execute_openai_api_turn_with_history_cancellable<F>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  history_messages: &[(String, String)],
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  mut stop_rx: Option<tokio::sync::watch::Receiver<u64>>,
   mut on_progress: F,
 ) -> Result<String, String>
 where
@@ -493,7 +599,6 @@ where
     .http1_only()
     .tcp_nodelay(true)
     .connect_timeout(Duration::from_secs(15))
-    .timeout(Duration::from_secs(120))
     .build()
     .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
 
@@ -503,6 +608,15 @@ where
       "role": "system",
       "content": system_prompt.trim()
     }));
+  }
+  for (role, content) in history_messages {
+    let r = if role == "assistant" { "assistant" } else { "user" };
+    if !content.trim().is_empty() {
+      messages.push(serde_json::json!({
+        "role": r,
+        "content": content.trim()
+      }));
+    }
   }
   messages.push(serde_json::json!({
     "role": "user",
@@ -527,23 +641,56 @@ where
     req
   };
 
-  let mut resp = match build_req(&client).send().await {
-    Ok(r) => r,
-    Err(first_err) if crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err) => {
+  let send_with_stop = |cli: &reqwest::Client| {
+    build_req(cli)
+  };
+  async fn await_send_with_stop(
+    req: reqwest::RequestBuilder,
+    stop_rx: &mut Option<tokio::sync::watch::Receiver<u64>>,
+  ) -> Result<Result<reqwest::Response, reqwest::Error>, String> {
+    let fut = tokio::time::timeout(Duration::from_secs(90), req.send());
+    if let Some(rx) = stop_rx.as_mut() {
+      tokio::select! {
+        _ = rx.changed() => Err("STOPPED".to_string()),
+        res = fut => match res {
+          Ok(inner) => Ok(inner),
+          Err(_) => Err("请求模型 API 首字节超时（90 秒）".to_string()),
+        }
+      }
+    } else {
+      match fut.await {
+        Ok(inner) => Ok(inner),
+        Err(_) => Err("请求模型 API 首字节超时（90 秒）".to_string()),
+      }
+    }
+  }
+
+  let first_send = await_send_with_stop(send_with_stop(&client), &mut stop_rx).await;
+  let mut resp = match first_send {
+    Ok(Ok(r)) => r,
+    Err(e) if e == "STOPPED" => return Err("已手动停止接力".to_string()),
+    Err(e) => return Err(e),
+    Ok(Err(first_err)) if crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err) => {
       let fresh_cli = crate::platform::new_reqwest_client_builder_with_alpn(true)
         .http1_only()
         .tcp_nodelay(true)
         .pool_max_idle_per_host(0)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| format!("初始化 HTTP/1.1 API 客户端失败: {e}"))?;
-      build_req(&fresh_cli)
-        .send()
-        .await
-        .map_err(|e| format!("请求模型 API 失败: {}", crate::protocol_client::format_reqwest_error(&e)))?
+      match await_send_with_stop(send_with_stop(&fresh_cli), &mut stop_rx).await {
+        Ok(Ok(r)) => r,
+        Err(e) if e == "STOPPED" => return Err("已手动停止接力".to_string()),
+        Err(e) => return Err(e),
+        Ok(Err(e)) => {
+          return Err(format!(
+            "请求模型 API 失败: {}",
+            crate::protocol_client::format_reqwest_error(&e)
+          ));
+        }
+      }
     }
-    Err(e) => {
+    Ok(Err(e)) => {
       return Err(format!(
         "请求模型 API 失败: {}",
         crate::protocol_client::format_reqwest_error(&e)
@@ -553,7 +700,20 @@ where
 
   let status = resp.status();
   if !status.is_success() {
-    let raw_err = resp.text().await.unwrap_or_default();
+    let raw_err = if let Some(ref mut rx) = stop_rx {
+      tokio::select! {
+        _ = rx.changed() => return Err("已手动停止接力".to_string()),
+        res = tokio::time::timeout(Duration::from_secs(30), resp.text()) => {
+          res.ok().and_then(Result::ok).unwrap_or_default()
+        }
+      }
+    } else {
+      tokio::time::timeout(Duration::from_secs(30), resp.text())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+    };
     let msg = serde_json::from_str::<Value>(&raw_err)
       .ok()
       .and_then(|v| {
@@ -574,10 +734,21 @@ where
     .to_ascii_lowercase();
 
   if !content_type.contains("text/event-stream") && content_type.contains("json") {
-    let raw_json = resp
-      .text()
-      .await
-      .map_err(|e| format!("读取模型响应失败: {e}"))?;
+    let raw_json = if let Some(ref mut rx) = stop_rx {
+      tokio::select! {
+        _ = rx.changed() => return Err("已手动停止接力".to_string()),
+        res = tokio::time::timeout(Duration::from_secs(30), resp.text()) => {
+          res
+            .map_err(|_| "读取模型响应超时".to_string())?
+            .map_err(|e| format!("读取模型响应失败: {e}"))?
+        }
+      }
+    } else {
+      tokio::time::timeout(Duration::from_secs(30), resp.text())
+        .await
+        .map_err(|_| "读取模型响应超时".to_string())?
+        .map_err(|e| format!("读取模型响应失败: {e}"))?
+    };
     let parsed: Value =
       serde_json::from_str(&raw_json).map_err(|e| format!("解析模型 JSON 失败: {e}"))?;
     let reply = parsed
@@ -599,11 +770,21 @@ where
     .checked_sub(Duration::from_secs(1))
     .unwrap_or_else(Instant::now);
 
-  while let Some(chunk) = resp
-    .chunk()
-    .await
-    .map_err(|e| format!("流式读取 API 响应中断: {e}"))?
-  {
+  loop {
+    let next_chunk = if let Some(rx) = stop_rx.as_mut() {
+      tokio::select! {
+        _ = rx.changed() => return Err("已手动停止接力".to_string()),
+        res = tokio::time::timeout(Duration::from_secs(60), resp.chunk()) => res,
+      }
+    } else {
+      tokio::time::timeout(Duration::from_secs(60), resp.chunk()).await
+    };
+    let chunk = match next_chunk {
+      Ok(Ok(Some(c))) => c,
+      Ok(Ok(None)) => break,
+      Ok(Err(e)) => return Err(format!("流式读取 API 响应中断: {e}")),
+      Err(_) => return Err("流式读取 API 响应空闲超时（60 秒无新输出）".to_string()),
+    };
     if raw_fallback.len() < 16384 {
       let take = (16384 - raw_fallback.len()).min(chunk.len());
       raw_fallback.extend_from_slice(&chunk[..take]);
@@ -1433,11 +1614,31 @@ enum CliStreamEvent {
 pub async fn execute_local_cli_turn<F>(
   agent: &ExternalAgentRecord,
   full_prompt: &str,
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_local_cli_turn_cancellable(agent, full_prompt, None, on_progress).await
+}
+
+#[cfg(desktop)]
+pub async fn execute_local_cli_turn_cancellable<F>(
+  agent: &ExternalAgentRecord,
+  full_prompt: &str,
+  mut stop_rx: Option<tokio::sync::watch::Receiver<u64>>,
   mut on_progress: F,
 ) -> Result<String, String>
 where
   F: FnMut(String),
 {
+  let preset = agent.provider_preset.trim().to_ascii_lowercase();
+  if preset == "hermes" {
+    return crate::protocol_hermes::execute_hermes_turn(agent, full_prompt, on_progress).await;
+  }
+  if preset == "orca" {
+    return crate::protocol_orca::execute_orca_turn(agent, full_prompt, on_progress).await;
+  }
   let (final_args, stdin_payload) = build_cli_args_and_stdin(&agent.args, full_prompt);
   let mut cmd = Command::new(&agent.command);
   cmd.args(&final_args);
@@ -1556,15 +1757,28 @@ where
   let mut last_emit = Instant::now()
     .checked_sub(Duration::from_secs(1))
     .unwrap_or_else(Instant::now);
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+  let max_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+  let idle_limit = Duration::from_secs(90);
 
   loop {
-    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let remain = max_deadline.saturating_duration_since(tokio::time::Instant::now());
     if remain.is_zero() {
       let _ = kill_tx.send(());
-      return Err("本地 CLI 执行超时（120 秒）".to_string());
+      return Err("本地 CLI 执行超时（10 分钟总上限）".to_string());
     }
-    match tokio::time::timeout(remain, rx.recv()).await {
+    let wait_dur = remain.min(idle_limit);
+    let evt = if let Some(srx) = stop_rx.as_mut() {
+      tokio::select! {
+        _ = srx.changed() => {
+          let _ = kill_tx.send(());
+          return Err("已手动停止接力".to_string());
+        }
+        res = tokio::time::timeout(wait_dur, rx.recv()) => res,
+      }
+    } else {
+      tokio::time::timeout(wait_dur, rx.recv()).await
+    };
+    match evt {
       Ok(Some(CliStreamEvent::Stdout(chunk))) => {
         stdout_acc.push_str(&chunk);
         if last_emit.elapsed() >= Duration::from_millis(180) && !stdout_acc.trim().is_empty() {
@@ -1583,7 +1797,7 @@ where
       Ok(None) => break,
       Err(_) => {
         let _ = kill_tx.send(());
-        return Err("本地 CLI 执行超时（120 秒）".to_string());
+        return Err("本地 CLI 执行空闲超时（90 秒无输出）".to_string());
       }
     }
   }
