@@ -4707,10 +4707,7 @@ impl SessionManager {
 
     if let Some(mgr_wv) = app.get_webview("manager") {
       if locked.should_apply_webview_bounds("manager", (0, 0, phys_size.width, phys_size.height)) {
-        let _ = mgr_wv.set_bounds(tauri::Rect {
-          position: tauri::PhysicalPosition::new(0, 0).into(),
-          size: tauri::PhysicalSize::new(phys_size.width, phys_size.height).into(),
-        });
+        platform::set_desktop_webview_bounds(&mgr_wv, 0, 0, phys_size.width, phys_size.height);
       }
     }
 
@@ -4729,10 +4726,7 @@ impl SessionManager {
         let rect = (left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
         if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
           if let Some(wv) = app.get_webview(&entry.webview_label) {
-            let _ = wv.set_bounds(tauri::Rect {
-              position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
-              size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
-            });
+            platform::set_desktop_webview_bounds(&wv, rect.0, rect.1, rect.2, rect.3);
             let _ = wv.show();
           }
         }
@@ -4744,10 +4738,7 @@ impl SessionManager {
         let rect = (offscreen_x, top_phys as i32, park_w, park_h);
         if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
           if let Some(wv) = app.get_webview(&entry.webview_label) {
-            let _ = wv.set_bounds(tauri::Rect {
-              position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
-              size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
-            });
+            platform::set_desktop_webview_bounds(&wv, rect.0, rect.1, rect.2, rect.3);
             let _ = wv.show();
           }
         }
@@ -4805,10 +4796,7 @@ impl SessionManager {
             }
             let rect = (left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
             if locked.should_apply_webview_bounds(&active_label, rect) {
-              let _ = acc_wv.set_bounds(tauri::Rect {
-                position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
-                size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
-              });
+              platform::set_desktop_webview_bounds(&acc_wv, rect.0, rect.1, rect.2, rect.3);
               #[cfg(target_os = "macos")]
               platform::apply_macos_webview_bottom_corners(&acc_wv, 19.0);
             }
@@ -4846,10 +4834,7 @@ impl SessionManager {
             let rect = (left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
             if locked.should_apply_webview_bounds(&loading_label, rect) {
               if let Some(loading_wv) = app.get_webview(&loading_label) {
-                let _ = loading_wv.set_bounds(tauri::Rect {
-                  position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
-                  size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
-                });
+                platform::set_desktop_webview_bounds(&loading_wv, rect.0, rect.1, rect.2, rect.3);
                 platform::apply_macos_webview_bottom_corners(&loading_wv, 19.0);
                 let _ = loading_wv.show();
                 platform::raise_desktop_webview_to_front(&mgr_wv);
@@ -4870,10 +4855,7 @@ impl SessionManager {
             let _ = wv.set_zoom(target_zoom);
           }
           if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
-            let _ = wv.set_bounds(tauri::Rect {
-              position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
-              size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
-            });
+            platform::set_desktop_webview_bounds(&wv, rect.0, rect.1, rect.2, rect.3);
             #[cfg(target_os = "macos")]
             platform::apply_macos_webview_bottom_corners(&wv, 14.0);
           }

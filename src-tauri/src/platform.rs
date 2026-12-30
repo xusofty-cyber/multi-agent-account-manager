@@ -2193,13 +2193,82 @@ pub fn focus_desktop_webview(webview: &tauri::Webview) {
   let _ = webview;
 }
 
+/// Linux: Tauri/wry puts child webviews into the window GtkBox with
+/// pack_start(expand), and Webview::set_bounds is a no-op unless the
+/// webview was created inside a GtkFixed. The account webview therefore
+/// covers the whole window and hides the manager UI. Reparent every
+/// desktop webview into one shared GtkFixed and position it explicitly.
+#[cfg(target_os = "linux")]
+pub fn set_desktop_webview_bounds(webview: &tauri::Webview, x: i32, y: i32, w: u32, h: u32) {
+  use gtk::prelude::*;
+  use std::cell::RefCell;
+  thread_local! {
+    static FIXED: RefCell<Option<gtk::Fixed>> = const { RefCell::new(None) };
+  }
+  let _ = webview.with_webview(move |pv| {
+    let widget = pv.inner();
+    let fixed = FIXED.with(|cell| {
+      let mut slot = cell.borrow_mut();
+      if let Some(f) = slot.as_ref() {
+        if f.parent().is_some() {
+          return Some(f.clone());
+        }
+      }
+      let parent = widget.parent()?;
+      if let Ok(f) = parent.clone().downcast::<gtk::Fixed>() {
+        *slot = Some(f.clone());
+        return Some(f);
+      }
+      let fixed = gtk::Fixed::new();
+      if let Ok(b) = parent.downcast::<gtk::Box>() {
+        b.pack_start(&fixed, true, true, 0);
+      } else {
+        return None;
+      }
+      fixed.show();
+      *slot = Some(fixed.clone());
+      Some(fixed)
+    });
+    let Some(fixed) = fixed else { return };
+    if widget.parent().as_ref() != Some(fixed.upcast_ref::<gtk::Widget>()) {
+      if let Some(old) = widget.parent().and_then(|p| p.downcast::<gtk::Container>().ok()) {
+        old.remove(&widget);
+      }
+      fixed.put(&widget, x, y);
+    }
+    widget.set_size_request(w as i32, h as i32);
+    fixed.move_(&widget, x, y);
+    widget.show();
+    if let Some(win) = widget.window() {
+      win.raise();
+    }
+  });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_desktop_webview_bounds(webview: &tauri::Webview, x: i32, y: i32, w: u32, h: u32) {
+  let _ = webview.set_bounds(tauri::Rect {
+    position: tauri::PhysicalPosition::new(x, y).into(),
+    size: tauri::PhysicalSize::new(w, h).into(),
+  });
+}
+
 #[cfg(desktop)]
 pub fn raise_desktop_webview_to_front(webview: &tauri::Webview) {
   #[cfg(target_os = "macos")]
   raise_macos_webview_to_front(webview);
   #[cfg(windows)]
   raise_windows_webview_to_front(webview);
-  #[cfg(not(any(target_os = "macos", windows)))]
+  #[cfg(target_os = "linux")]
+  {
+    use gtk::prelude::*;
+    let _ = webview.with_webview(|pv| {
+      if let Some(win) = pv.inner().window() {
+        win.raise();
+      }
+    });
+  }
+  #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
   let _ = webview;
 }
 
