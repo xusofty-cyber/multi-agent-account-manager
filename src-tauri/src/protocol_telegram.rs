@@ -118,6 +118,21 @@ pub enum TelegramAuthState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TelegramActiveSession {
+  pub id: String,
+  pub is_current: bool,
+  pub device_model: String,
+  pub platform: String,
+  pub system_version: String,
+  pub application_name: String,
+  pub application_version: String,
+  pub country: String,
+  pub ip: String,
+  pub last_active_date: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TelegramAccountSnapshot {
   pub uuid: String,
   pub running: bool,
@@ -125,6 +140,9 @@ pub struct TelegramAccountSnapshot {
   pub auth_state: TelegramAuthState,
   pub proxy_status: String,
   pub me: Option<TelegramUserProfile>,
+  pub bio: Option<String>,
+  pub active_sessions: Vec<TelegramActiveSession>,
+  pub storage_summary: Option<String>,
   pub chats: Vec<TelegramChatItem>,
   pub active_chat_messages: BTreeMap<i64, Vec<TelegramMessageItem>>,
   pub last_error: Option<String>,
@@ -138,6 +156,9 @@ struct AccountSessionState {
   auth_state: TelegramAuthState,
   proxy_status: String,
   me: Option<TelegramUserProfile>,
+  bio: Option<String>,
+  active_sessions: Vec<TelegramActiveSession>,
+  storage_summary: Option<String>,
   chats: BTreeMap<i64, TelegramChatItem>,
   messages: BTreeMap<i64, Vec<TelegramMessageItem>>,
   users: HashMap<i64, String>,
@@ -156,6 +177,9 @@ impl AccountSessionState {
       auth_state: self.auth_state.clone(),
       proxy_status: self.proxy_status.clone(),
       me: self.me.clone(),
+      bio: self.bio.clone(),
+      active_sessions: self.active_sessions.clone(),
+      storage_summary: self.storage_summary.clone(),
       chats,
       active_chat_messages: self.messages.clone(),
       last_error: self.last_error.clone(),
@@ -982,6 +1006,60 @@ fn handle_tdlib_event(val: Value) {
           should_emit = true;
         }
       }
+      "userFullInfo" => {
+        if val.get("@extra").and_then(|v| v.as_str()) == Some("getMyFullInfo") {
+          let bio = val
+            .get("bio")
+            .and_then(|b| b.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+          sess.bio = Some(bio);
+          should_emit = true;
+        }
+      }
+      "sessions" => {
+        if let Some(arr) = val.get("sessions").and_then(|v| v.as_array()) {
+          sess.active_sessions = arr
+            .iter()
+            .map(|s| TelegramActiveSession {
+              id: s
+                .get("id")
+                .and_then(|v| v.as_str().map(|x| x.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .unwrap_or_default(),
+              is_current: s.get("is_current").and_then(|v| v.as_bool()).unwrap_or(false),
+              device_model: s.get("device_model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+              platform: s.get("platform").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+              system_version: s.get("system_version").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+              application_name: s.get("application_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+              application_version: s.get("application_version").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+              country: s.get("country").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+              ip: s.get("ip_address").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+              last_active_date: s.get("last_active_date").and_then(|v| v.as_i64()).unwrap_or(0),
+            })
+            .collect();
+          should_emit = true;
+        }
+      }
+      "storageStatisticsFast" => {
+        let files = val.get("files_size").and_then(|v| v.as_i64()).unwrap_or(0);
+        let db = val.get("database_size").and_then(|v| v.as_i64()).unwrap_or(0);
+        let lang = val
+          .get("language_pack_database_size")
+          .and_then(|v| v.as_i64())
+          .unwrap_or(0);
+        let log = val.get("log_size").and_then(|v| v.as_i64()).unwrap_or(0);
+        let bytes = files.saturating_add(db).saturating_add(lang).saturating_add(log);
+        let mb = (bytes as f64) / (1024.0 * 1024.0);
+        sess.storage_summary = Some(format!("{mb:.2} MB"));
+        should_emit = true;
+      }
+      "storageStatistics" => {
+        let bytes = val.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+        let mb = (bytes as f64) / (1024.0 * 1024.0);
+        sess.storage_summary = Some(format!("{mb:.2} MB"));
+        should_emit = true;
+      }
       "error" => {
         let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
         let message = val.get("message").and_then(|v| v.as_str()).unwrap_or("TDLib 错误");
@@ -1130,6 +1208,9 @@ pub fn start_telegram_session(
         auth_state: TelegramAuthState::WaitTdlibParameters,
         proxy_status: proxy_status.clone(),
         me: None,
+        bio: None,
+        active_sessions: Vec::new(),
+        storage_summary: None,
         chats: BTreeMap::new(),
         messages: BTreeMap::new(),
         users: HashMap::new(),
@@ -1208,6 +1289,9 @@ pub fn get_telegram_account_snapshot(
       auth_state: TelegramAuthState::Stopped,
       proxy_status: fallback_proxy_status,
       me: None,
+      bio: None,
+      active_sessions: Vec::new(),
+      storage_summary: None,
       chats: Vec::new(),
       active_chat_messages: BTreeMap::new(),
       last_error: None,
@@ -1381,6 +1465,109 @@ pub fn send_text_message(uuid: &str, chat_id: i64, text: &str) -> Result<(), Str
   )
 }
 
+pub fn fetch_settings_data(uuid: &str) -> Result<(), String> {
+  let my_uid = {
+    let reg = registry();
+    let sessions = reg
+      .sessions_by_uuid
+      .lock()
+      .map_err(|_| "TDLib 会话锁异常".to_string())?;
+    sessions.get(uuid).and_then(|s| s.me.as_ref().map(|m| m.id))
+  };
+  send_for_uuid(uuid, &json!({ "@type": "getMe", "@extra": "getMe" }))?;
+  if let Some(uid) = my_uid {
+    send_for_uuid(
+      uuid,
+      &json!({ "@type": "getUserFullInfo", "user_id": uid, "@extra": "getMyFullInfo" }),
+    )?;
+  }
+  send_for_uuid(uuid, &json!({ "@type": "getActiveSessions" }))?;
+  send_for_uuid(uuid, &json!({ "@type": "getStorageStatisticsFast" }))?;
+  Ok(())
+}
+
+pub fn update_profile(
+  uuid: &str,
+  first_name: &str,
+  last_name: &str,
+  bio: &str,
+  username: Option<&str>,
+) -> Result<(), String> {
+  let fn_clean = first_name.trim();
+  if fn_clean.is_empty() {
+    return Err("名字 (First Name) 不能为空".to_string());
+  }
+  send_for_uuid(
+    uuid,
+    &json!({
+      "@type": "setName",
+      "first_name": fn_clean,
+      "last_name": last_name.trim()
+    }),
+  )?;
+  send_for_uuid(
+    uuid,
+    &json!({
+      "@type": "setBio",
+      "bio": bio.trim()
+    }),
+  )?;
+  if let Some(uname) = username {
+    let clean_u = uname.trim().trim_start_matches('@');
+    send_for_uuid(
+      uuid,
+      &json!({
+        "@type": "setUsername",
+        "username": clean_u
+      }),
+    )?;
+  }
+  let _ = fetch_settings_data(uuid);
+  Ok(())
+}
+
+pub fn terminate_device_session(uuid: &str, session_id: &str) -> Result<(), String> {
+  let sid: i64 = session_id
+    .trim()
+    .parse()
+    .map_err(|_| "无效的设备会话 ID".to_string())?;
+  send_for_uuid(
+    uuid,
+    &json!({
+      "@type": "terminateSession",
+      "session_id": sid
+    }),
+  )?;
+  send_for_uuid(uuid, &json!({ "@type": "getActiveSessions" }))?;
+  Ok(())
+}
+
+pub fn terminate_other_sessions(uuid: &str) -> Result<(), String> {
+  send_for_uuid(uuid, &json!({ "@type": "terminateAllOtherSessions" }))?;
+  send_for_uuid(uuid, &json!({ "@type": "getActiveSessions" }))?;
+  Ok(())
+}
+
+pub fn optimize_storage(uuid: &str) -> Result<(), String> {
+  send_for_uuid(
+    uuid,
+    &json!({
+      "@type": "optimizeStorage",
+      "size": -1,
+      "ttl": 7 * 24 * 3600,
+      "count": -1,
+      "immunity_delay": 0,
+      "file_types": [],
+      "chat_ids": [],
+      "exclude_chat_ids": [],
+      "return_deleted_file_statistics": false,
+      "chat_limit": 100
+    }),
+  )?;
+  send_for_uuid(uuid, &json!({ "@type": "getStorageStatisticsFast" }))?;
+  Ok(())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1455,6 +1642,9 @@ mod tests {
           auth_state: TelegramAuthState::WaitTdlibParameters,
           proxy_status: "SOCKS5 127.0.0.1:1080".to_string(),
           me: None,
+          bio: None,
+          active_sessions: Vec::new(),
+          storage_summary: None,
           chats: BTreeMap::new(),
           messages: BTreeMap::new(),
           users: HashMap::new(),

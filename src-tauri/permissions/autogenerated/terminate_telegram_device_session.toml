@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-terminate-telegram-device-session"
+description = "Enables the terminate_telegram_device_session command without any pre-configured scope."
+commands.allow = ["terminate_telegram_device_session"]
+
+[[permission]]
+identifier = "deny-terminate-telegram-device-session"
+description = "Denies the terminate_telegram_device_session command without any pre-configured scope."
+commands.deny = ["terminate_telegram_device_session"]

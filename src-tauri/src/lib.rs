@@ -1258,6 +1258,73 @@ async fn regenerate_telegram_fingerprint(
 }
 
 #[tauri::command]
+async fn fetch_telegram_settings_data(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取 Telegram 设置".to_string());
+  }
+  mgr.fetch_telegram_settings_data(&uuid).await
+}
+
+#[tauri::command]
+async fn update_telegram_profile(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  first_name: String,
+  last_name: String,
+  bio: String,
+  username: Option<String>,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改 Telegram 个人资料".to_string());
+  }
+  mgr
+    .update_telegram_profile(&uuid, &first_name, &last_name, &bio, username.as_deref())
+    .await
+}
+
+#[tauri::command]
+async fn terminate_telegram_device_session(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  session_id: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以管理 Telegram 登录设备".to_string());
+  }
+  mgr.terminate_telegram_device_session(&uuid, &session_id).await
+}
+
+#[tauri::command]
+async fn terminate_other_telegram_sessions(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以管理 Telegram 登录设备".to_string());
+  }
+  mgr.terminate_other_telegram_sessions(&uuid).await
+}
+
+#[tauri::command]
+async fn optimize_telegram_storage(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清理 Telegram 本地缓存".to_string());
+  }
+  mgr.optimize_telegram_storage(&uuid).await
+}
+
+#[tauri::command]
 async fn send_xiaodou_sms_code(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -5962,6 +6029,11 @@ pub fn run() {
       send_telegram_message,
       update_telegram_fingerprint,
       regenerate_telegram_fingerprint,
+      fetch_telegram_settings_data,
+      update_telegram_profile,
+      terminate_telegram_device_session,
+      terminate_other_telegram_sessions,
+      optimize_telegram_storage,
       send_xiaodou_sms_code,
       login_xiaodou_sms_code,
       open_xiaodou_sso_login,

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fetch-telegram-settings-data"
+description = "Enables the fetch_telegram_settings_data command without any pre-configured scope."
+commands.allow = ["fetch_telegram_settings_data"]
+
+[[permission]]
+identifier = "deny-fetch-telegram-settings-data"
+description = "Denies the fetch_telegram_settings_data command without any pre-configured scope."
+commands.deny = ["fetch_telegram_settings_data"]

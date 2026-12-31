@@ -297,6 +297,11 @@
     "allow-get-telegram-chat-history",
     "allow-send-telegram-message",
     "allow-update-telegram-fingerprint",
-    "allow-regenerate-telegram-fingerprint"
+    "allow-regenerate-telegram-fingerprint",
+    "allow-fetch-telegram-settings-data",
+    "allow-update-telegram-profile",
+    "allow-terminate-telegram-device-session",
+    "allow-terminate-other-telegram-sessions",
+    "allow-optimize-telegram-storage"
   ]
 }

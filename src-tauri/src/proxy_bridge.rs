@@ -9,9 +9,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const POOL_FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const PROXY_CONNECT_READ_TIMEOUT: Duration = Duration::from_secs(18);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const POOL_FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const PROXY_CONNECT_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
 const POOL_COOLDOWN: Duration = Duration::from_secs(60);
@@ -2004,7 +2004,7 @@ async fn handle_public_media_request(
     request.push_str("Connection: close\r\n\r\n");
     remote.write_all(request.as_bytes()).await.map_err(|err| err.to_string())?;
     client.write_all(&pending).await.map_err(|err| err.to_string())?;
-    tokio::time::timeout(Duration::from_secs(30), tokio::io::copy(&mut remote, &mut client))
+    tokio::time::timeout(Duration::from_secs(60), tokio::io::copy(&mut remote, &mut client))
       .await
       .map_err(|_| "读取媒体响应超时".to_string())?
       .map_err(|err| err.to_string())?;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-terminate-other-telegram-sessions"
+description = "Enables the terminate_other_telegram_sessions command without any pre-configured scope."
+commands.allow = ["terminate_other_telegram_sessions"]
+
+[[permission]]
+identifier = "deny-terminate-other-telegram-sessions"
+description = "Denies the terminate_other_telegram_sessions command without any pre-configured scope."
+commands.deny = ["terminate_other_telegram_sessions"]

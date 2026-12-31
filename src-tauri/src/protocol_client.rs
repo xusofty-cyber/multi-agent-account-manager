@@ -51,7 +51,7 @@ pub fn build_fresh_protocol_http_client(
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
   let is_dynamic = proxy_url.is_some_and(crate::proxy_bridge::is_dynamic_rotating_proxy);
-  let connect_timeout_secs = timeout_secs.clamp(8, 18);
+  let connect_timeout_secs = timeout_secs.clamp(8, 45).min(timeout_secs);
   let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
     .http1_only()
     .tcp_nodelay(true)
@@ -83,7 +83,7 @@ pub fn build_fresh_http1_protocol_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  let connect_timeout_secs = timeout_secs.clamp(8, 18);
+  let connect_timeout_secs = timeout_secs.clamp(8, 45).min(timeout_secs);
   let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
     .user_agent(CHROME_UA)
     .http1_only()

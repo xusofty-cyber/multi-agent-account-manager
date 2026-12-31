@@ -39,6 +39,11 @@ const tgPhoneDraftByUuid = new Map<string, string>();
 const tgCodeDraftByUuid = new Map<string, string>();
 const tgPasswordDraftByUuid = new Map<string, string>();
 const tgFingerprintExpandedByUuid = new Map<string, boolean>();
+const tgSettingsOpenByUuid = new Map<string, boolean>();
+const tgProfileDraftByUuid = new Map<
+  string,
+  { firstName: string; lastName: string; username: string; bio: string }
+>();
 const tgBusyByUuid = new Map<string, string>();
 const tgErrorByUuid = new Map<string, string>();
 const tgFetchInFlight = new Set<string>();
@@ -88,7 +93,35 @@ export async function refreshTelegramAccountState(
     }
     const activeRoot = document.querySelector<HTMLElement>(".tg-stage-root");
     if (activeRoot?.dataset.tgUuid === uuid) {
+      const focused = document.activeElement;
+      const focusId =
+        focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement
+          ? activeRoot.contains(focused)
+            ? focused.id
+            : ""
+          : "";
+      const selStart =
+        focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement
+          ? focused.selectionStart
+          : null;
+      const selEnd =
+        focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement
+          ? focused.selectionEnd
+          : null;
       ctx.rerender();
+      if (focusId) {
+        requestAnimationFrame(() => {
+          const nextEl = document.getElementById(focusId);
+          if (nextEl instanceof HTMLInputElement || nextEl instanceof HTMLTextAreaElement) {
+            nextEl.focus({ preventScroll: true });
+            if (selStart !== null && selEnd !== null) {
+              try {
+                nextEl.setSelectionRange(selStart, selEnd);
+              } catch {}
+            }
+          }
+        });
+      }
     }
   } catch (err) {
     tgErrorByUuid.set(uuid, String(err));
@@ -126,6 +159,7 @@ export function renderTelegramStageView(
         ? redactProxyUrl(acc.proxyUrl)
         : "直连 (未配置代理)");
   const fpExpanded = tgFingerprintExpandedByUuid.get(uuid) ?? false;
+  const settingsOpen = tgSettingsOpenByUuid.get(uuid) ?? false;
   const authKind = tg?.authState.kind ?? "stopped";
 
   const fpBadgeHtml = fp
@@ -169,7 +203,91 @@ export function renderTelegramStageView(
     : "";
 
   let bodyHtml = "";
-  if (authKind === "ready" && tg) {
+  if (authKind === "ready" && tg && settingsOpen) {
+    const draft = tgProfileDraftByUuid.get(uuid) ?? {
+      firstName: tg.me?.firstName ?? "",
+      lastName: tg.me?.lastName ?? "",
+      username: tg.me?.username ?? "",
+      bio: tg.bio ?? "",
+    };
+    const sessionsHtml =
+      tg.activeSessions.length > 0
+        ? tg.activeSessions
+            .map((s) => {
+              const label = `${s.deviceModel || s.platform || "未知设备"} · ${s.applicationName} ${s.applicationVersion}`.trim();
+              const meta = [s.systemVersion, s.country, s.ip].filter(Boolean).join(" · ");
+              return `
+                <div class="tg-session-row">
+                  <div class="tg-session-info">
+                    <div class="tg-session-title">
+                      <span>${esc(label)}</span>
+                      ${s.isCurrent ? `<span class="tg-session-cur">当前设备</span>` : ""}
+                    </div>
+                    <div class="tg-session-meta">${esc(meta || "未知来源")}</div>
+                  </div>
+                  ${
+                    !s.isCurrent
+                      ? `<button class="btn danger mini-test-btn" data-tg-term-sid="${esc(s.id)}" type="button" ${
+                          busy ? "disabled" : ""
+                        }>踢出</button>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")
+        : `<div class="tg-empty-hint">暂无设备列表，可点击刷新设备</div>`;
+
+    bodyHtml = `
+      <div class="tg-settings-scroll">
+        <div class="tg-settings-grid">
+          <section class="tg-settings-card">
+            <div class="tg-settings-card-hdr">
+              <strong>个人资料</strong>
+              <span class="tg-settings-sub">ID: ${tg.me?.id ?? "-"} ${tg.me?.phoneNumber ? `· +${esc(tg.me.phoneNumber)}` : ""}</span>
+            </div>
+            <div class="tg-fp-grid">
+              <label><span>名字 (First Name)</span><input id="tg-prof-first" class="modal-input" value="${esc(draft.firstName)}" /></label>
+              <label><span>姓氏 (Last Name)</span><input id="tg-prof-last" class="modal-input" value="${esc(draft.lastName)}" /></label>
+              <label><span>用户名 (@username)</span><input id="tg-prof-user" class="modal-input" placeholder="不含 @，留空则不修改" value="${esc(draft.username)}" /></label>
+              <label><span>个人简介 (Bio)</span><input id="tg-prof-bio" class="modal-input" maxlength="70" value="${esc(draft.bio)}" /></label>
+            </div>
+            <div class="tg-fp-actions">
+              <button id="tg-prof-save-btn" class="btn primary" type="button" ${busy ? "disabled" : ""}>${
+                busy === "profile" ? "正在保存..." : "保存个人资料"
+              }</button>
+            </div>
+          </section>
+
+          <section class="tg-settings-card">
+            <div class="tg-settings-card-hdr">
+              <strong>已登录设备 (${tg.activeSessions.length})</strong>
+              <div class="tg-settings-hdr-btns">
+                <button id="tg-sessions-refresh-btn" class="btn mini-test-btn" type="button" ${busy ? "disabled" : ""}>刷新设备</button>
+                <button id="tg-sessions-term-all-btn" class="btn danger mini-test-btn" type="button" ${
+                  busy || !tg.activeSessions.some((s) => !s.isCurrent) ? "disabled" : ""
+                }>踢出其他所有设备</button>
+              </div>
+            </div>
+            <div class="tg-sessions-list">${sessionsHtml}</div>
+          </section>
+
+          <section class="tg-settings-card">
+            <div class="tg-settings-card-hdr">
+              <strong>本地缓存与代理隔离</strong>
+              <span class="tg-settings-sub">缓存占用: ${esc(tg.storageSummary || "未知")}</span>
+            </div>
+            <p class="tg-settings-desc">当前代理通道：<strong>${esc(proxyStatus)}</strong>。数据隔离存储在账号独立目录的 tg_db 与 tg_files 下。</p>
+            <div class="tg-fp-actions">
+              <button id="tg-optimize-storage-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${
+                busy === "storage" ? "清理中..." : "清理 7 天前媒体缓存"
+              }</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+  } else if (authKind === "ready" && tg) {
     const searchQ = (tgSearchDraftByUuid.get(uuid) ?? "").trim().toLowerCase();
     const filteredChats = tg.chats.filter(
       (c) => !searchQ || c.title.toLowerCase().includes(searchQ)
@@ -355,7 +473,10 @@ export function renderTelegramStageView(
         <div class="tg-hdr-actions">
           ${
             authKind === "ready"
-              ? `<button id="tg-refresh-chats-btn" class="btn" type="button" ${busy ? "disabled" : ""}>刷新会话</button>
+              ? `<button id="tg-toggle-settings-btn" class="btn ${settingsOpen ? "primary" : ""}" type="button" ${busy ? "disabled" : ""}>${
+                   settingsOpen ? "返回聊天" : "账号设置"
+                 }</button>
+                 <button id="tg-refresh-chats-btn" class="btn" type="button" ${busy ? "disabled" : ""}>刷新会话</button>
                  <button id="tg-logout-btn" class="btn danger" type="button" ${busy ? "disabled" : ""}>退出登录</button>`
               : tg?.running
                 ? `<button id="tg-stop-btn" class="btn" type="button" ${busy ? "disabled" : ""}>停止客户端</button>`
@@ -450,6 +571,76 @@ export function bindTelegramStageHandlers(ctx: TelegramUiContext): void {
     void runAction("logout", async () => {
       const snap = await invoke<ManagerSnapshot>("logout_telegram_account", { uuid });
       ctx.onSnapshotUpdated(snap);
+    });
+  });
+
+  root.querySelector("#tg-toggle-settings-btn")?.addEventListener("click", () => {
+    const nextOpen = !(tgSettingsOpenByUuid.get(uuid) ?? false);
+    tgSettingsOpenByUuid.set(uuid, nextOpen);
+    if (nextOpen) {
+      void invoke("fetch_telegram_settings_data", { uuid })
+        .then(() => refreshTelegramAccountState(uuid, ctx))
+        .catch(() => {});
+    }
+    ctx.rerender();
+  });
+
+  const syncProfileDraft = () => {
+    const firstName = root.querySelector<HTMLInputElement>("#tg-prof-first")?.value ?? "";
+    const lastName = root.querySelector<HTMLInputElement>("#tg-prof-last")?.value ?? "";
+    const username = root.querySelector<HTMLInputElement>("#tg-prof-user")?.value ?? "";
+    const bio = root.querySelector<HTMLInputElement>("#tg-prof-bio")?.value ?? "";
+    tgProfileDraftByUuid.set(uuid, { firstName, lastName, username, bio });
+  };
+  ["#tg-prof-first", "#tg-prof-last", "#tg-prof-user", "#tg-prof-bio"].forEach((sel) => {
+    root.querySelector<HTMLInputElement>(sel)?.addEventListener("input", syncProfileDraft);
+  });
+
+  root.querySelector("#tg-prof-save-btn")?.addEventListener("click", () => {
+    syncProfileDraft();
+    const d = tgProfileDraftByUuid.get(uuid);
+    if (!d) return;
+    const origUsername = tgSnapshots.get(uuid)?.me?.username ?? "";
+    const nextUsername = d.username.trim().replace(/^@/, "");
+    const usernameArg = nextUsername && nextUsername !== origUsername ? nextUsername : null;
+    void runAction("profile", async () => {
+      await invoke("update_telegram_profile", {
+        uuid,
+        firstName: d.firstName,
+        lastName: d.lastName,
+        bio: d.bio,
+        username: usernameArg,
+      });
+    });
+  });
+
+  root.querySelector("#tg-sessions-refresh-btn")?.addEventListener("click", () => {
+    void runAction("sessions", async () => {
+      await invoke("fetch_telegram_settings_data", { uuid });
+    });
+  });
+
+  root.querySelector("#tg-sessions-term-all-btn")?.addEventListener("click", () => {
+    if (!window.confirm("确定要踢出除当前设备外的所有其他登录设备吗？")) return;
+    void runAction("sessions", async () => {
+      await invoke("terminate_other_telegram_sessions", { uuid });
+    });
+  });
+
+  root.querySelectorAll<HTMLElement>("[data-tg-term-sid]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sessionId = btn.dataset.tgTermSid;
+      if (!sessionId) return;
+      if (!window.confirm("确定要踢出该登录设备吗？")) return;
+      void runAction("sessions", async () => {
+        await invoke("terminate_telegram_device_session", { uuid, sessionId });
+      });
+    });
+  });
+
+  root.querySelector("#tg-optimize-storage-btn")?.addEventListener("click", () => {
+    void runAction("storage", async () => {
+      await invoke("optimize_telegram_storage", { uuid });
     });
   });
 

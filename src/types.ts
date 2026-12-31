@@ -579,6 +579,19 @@ export type TelegramAuthState =
   | { kind: "loggingOut" }
   | { kind: "closed" };
 
+export interface TelegramActiveSession {
+  id: string;
+  isCurrent: boolean;
+  deviceModel: string;
+  platform: string;
+  systemVersion: string;
+  applicationName: string;
+  applicationVersion: string;
+  country: string;
+  ip: string;
+  lastActiveDate: number;
+}
+
 export interface TelegramAccountSnapshot {
   uuid: string;
   running: boolean;
@@ -586,6 +599,9 @@ export interface TelegramAccountSnapshot {
   authState: TelegramAuthState;
   proxyStatus: string;
   me?: TelegramUserProfile | null;
+  bio?: string | null;
+  activeSessions: TelegramActiveSession[];
+  storageSummary?: string | null;
   chats: TelegramChatItem[];
   activeChatMessages: Record<string, TelegramMessageItem[]>;
   lastError?: string | null;

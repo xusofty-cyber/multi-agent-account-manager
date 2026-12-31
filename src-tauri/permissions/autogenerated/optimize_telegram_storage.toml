@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-optimize-telegram-storage"
+description = "Enables the optimize_telegram_storage command without any pre-configured scope."
+commands.allow = ["optimize_telegram_storage"]
+
+[[permission]]
+identifier = "deny-optimize-telegram-storage"
+description = "Denies the optimize_telegram_storage command without any pre-configured scope."
+commands.deny = ["optimize_telegram_storage"]

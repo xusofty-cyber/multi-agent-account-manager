@@ -4858,4 +4858,49 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
+
+  pub async fn fetch_telegram_settings_data(
+    self: &Arc<Self>,
+    uuid: &str,
+  ) -> Result<(), String> {
+    let clean = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    crate::protocol_telegram::fetch_settings_data(&clean)
+  }
+
+  pub async fn update_telegram_profile(
+    self: &Arc<Self>,
+    uuid: &str,
+    first_name: &str,
+    last_name: &str,
+    bio: &str,
+    username: Option<&str>,
+  ) -> Result<(), String> {
+    let clean = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    crate::protocol_telegram::update_profile(&clean, first_name, last_name, bio, username)
+  }
+
+  pub async fn terminate_telegram_device_session(
+    self: &Arc<Self>,
+    uuid: &str,
+    session_id: &str,
+  ) -> Result<(), String> {
+    let clean = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    crate::protocol_telegram::terminate_device_session(&clean, session_id)
+  }
+
+  pub async fn terminate_other_telegram_sessions(
+    self: &Arc<Self>,
+    uuid: &str,
+  ) -> Result<(), String> {
+    let clean = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    crate::protocol_telegram::terminate_other_sessions(&clean)
+  }
+
+  pub async fn optimize_telegram_storage(
+    self: &Arc<Self>,
+    uuid: &str,
+  ) -> Result<(), String> {
+    let clean = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    crate::protocol_telegram::optimize_storage(&clean)
+  }
 }

@@ -3200,7 +3200,7 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  const INITIAL_PROXY_LOAD_TIMEOUT_MS: u64 = 30_000;
+  const INITIAL_PROXY_LOAD_TIMEOUT_MS: u64 = 60_000;
 
   #[cfg(desktop)]
   fn spawn_fg_early_paint_probe(
