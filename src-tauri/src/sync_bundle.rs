@@ -121,6 +121,8 @@ pub struct SyncAppConfigBundle {
   pub relay_proxy: Option<RelayProxyConfig>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub preferences: Option<SyncAppPreferences>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub installed_plugins: Vec<crate::storage::SyncedPluginRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

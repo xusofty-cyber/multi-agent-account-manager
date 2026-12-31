@@ -209,6 +209,7 @@ export function attachLiquidLens(
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
+    delete container.dataset.lgAnimating;
   };
 
   const tick = (now: number): void => {
@@ -282,6 +283,7 @@ export function attachLiquidLens(
 
   const startLoop = (): void => {
     if (rafId || destroyed) return;
+    container.dataset.lgAnimating = "true";
     lastTime = performance.now();
     rafId = requestAnimationFrame(tick);
   };
@@ -308,6 +310,7 @@ export function attachLiquidLens(
     Math.abs(cur.h - target.h) > 0.5;
 
   if (isLiquidReducedMotion() || !movedFromPrev) {
+    delete container.dataset.lgAnimating;
     cur = { ...target };
     paint(1, 1, 0);
     updateIconMagnify();
@@ -339,8 +342,10 @@ export function attachLiquidLens(
     const delta = ((opts.axis === "x" ? e.clientX : e.clientY) - dragStartClient) / zoom;
     if (!dragMoved && Math.abs(delta) > 6) {
       dragMoved = true;
+      container.dataset.lgAnimating = "true";
       measure();
       stopLoop();
+      container.dataset.lgAnimating = "true";
       container.setPointerCapture?.(e.pointerId);
     }
     if (!dragMoved) return;
@@ -383,6 +388,8 @@ export function attachLiquidLens(
         target = { ...rects[nextIdx] };
         startLoop();
       }
+    } else {
+      delete container.dataset.lgAnimating;
     }
   };
 

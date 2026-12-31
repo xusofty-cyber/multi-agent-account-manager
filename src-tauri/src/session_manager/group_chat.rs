@@ -12,6 +12,16 @@ impl SessionManager {
         provider_id: raw.provider_id.clone(),
         uuid,
       })
+    } else if raw.provider_id.is_plugin() {
+      let (base, mode) = parse_cue_role_uuid(&raw.uuid)?;
+      let uuid = match mode.as_deref() {
+        Some(m) if m.eq_ignore_ascii_case("agent") => format!("{base}#agent"),
+        _ => base,
+      };
+      Some(AccountKey {
+        provider_id: raw.provider_id.clone(),
+        uuid,
+      })
     } else {
       normalize_uuid(&raw.uuid).map(|uuid| AccountKey {
         provider_id: raw.provider_id.clone(),
@@ -49,6 +59,9 @@ impl SessionManager {
             return Some(format!("{}·{}", role_name, acc.alias.trim()));
           }
         }
+      }
+      if crate::storage::plugin_mode_from_key(key) == Some("agent") {
+        return Some(format!("{}·Agent", acc.alias.trim()));
       }
       Some(acc.alias.clone())
     }
@@ -102,6 +115,15 @@ impl SessionManager {
       if let Some(role_uid) = cue_role_uid_from_key(&key) {
         if !already_member && !acc.cue_agents.iter().any(|p| p.agent_uid == role_uid) {
           return Err(format!("账号「{}」中未找到所选 Cue 角色", acc.alias));
+        }
+      }
+      if crate::storage::plugin_mode_from_key(&key) == Some("agent") && !already_member {
+        let supports_fp = resolve_provider(&key.provider_id).is_some_and(|spec| {
+          spec.info.require_fingerprint_browser
+            || spec.info.plugin_browser.is_some_and(|b| b.allows_fingerprint())
+        });
+        if !supports_fp {
+          return Err(format!("账号「{}」暂不支持以 Agent 模式加入群聊", acc.alias));
         }
       }
       members.push(key);
@@ -3721,7 +3743,6 @@ impl SessionManager {
     Ok((webview, view_id))
   }
 
-  #[cfg(desktop)]
   pub(super) fn normalize_url_for_thread(url: &Url) -> String {
     let scheme = url.scheme().to_ascii_lowercase();
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();

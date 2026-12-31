@@ -14,7 +14,7 @@ enum TranslateCandidate {
 }
 
 fn supports_protocol_translation(pid: &ProviderId) -> bool {
-  pid.is_muse() || pid.is_hark() || pid.is_cue() || pid.is_xiaodou() || pid.is_dot() || pid.is_gemini()
+  crate::agent_backend::is_protocol_capable(pid)
 }
 
 fn provider_short_label(pid: &ProviderId) -> &'static str {
@@ -3123,7 +3123,10 @@ impl SessionManager {
           drop(locked);
           return self.refresh_cue_account_status(app, &uuid).await;
         }
-        if Self::uses_native_direct_stage(&acc) {
+        if Self::uses_native_direct_stage(&acc)
+          && (!acc.provider_id.is_plugin()
+            || crate::agent_backend::is_plugin_protocol_capable(&acc.provider_id))
+        {
           drop(locked);
           return self.refresh_lightweight_account_status(app, key, true).await;
         }
@@ -3210,7 +3213,10 @@ impl SessionManager {
       .unwrap_or_default();
     let allow_dot_oauth =
       key.provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&profile_dir);
-    if cookie_header.trim().is_empty() && !allow_dot_oauth {
+    if cookie_header.trim().is_empty()
+      && !allow_dot_oauth
+      && !crate::agent_backend::uses_cookie_free_auth(&key.provider_id)
+    {
       return false;
     }
     let probe = async {
@@ -3256,6 +3262,23 @@ impl SessionManager {
           .await,
           crate::protocol_client::ProtocolOutcome::Ok(_)
         )
+      } else if crate::agent_backend::is_plugin_protocol_capable(&key.provider_id) {
+        let app_data_dir = self.app_data_dir().await;
+        if let Some(backend) = crate::agent_backend::resolve_backend(&key.provider_id) {
+          matches!(
+            backend
+              .check_auth(crate::agent_backend::BackendAuthContext {
+                app_data_dir: &app_data_dir,
+                account_uuid: &key.uuid,
+                proxy_url: proxy_url.as_ref(),
+                cookie_header: &cookie_header,
+              })
+              .await,
+            crate::protocol_client::ProtocolOutcome::Ok(_)
+          )
+        } else {
+          false
+        }
       } else {
         false
       }
@@ -3398,7 +3421,7 @@ impl SessionManager {
       tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
 
-    match self.delete_profile_for_key(app, &uuid).await {
+    match self.delete_profile_for_key_inner(app, &key, false).await {
       Ok(()) => {
         crate::observability::log_account_audit(
           provider_id.as_str(),
@@ -3898,7 +3921,7 @@ impl SessionManager {
             }
           } else {
             let cookie_header = match self.read_protocol_cookie_header_for_key(app, key).await {
-              Ok(c) if !c.trim().is_empty() => c,
+              Ok(c) if !c.trim().is_empty() || crate::agent_backend::uses_cookie_free_auth(&key.provider_id) => c,
               Ok(_) => {
                 last_err = format!("{provider_label} 账号「{alias}」缺少登录 Cookie");
                 continue;
@@ -3939,6 +3962,24 @@ impl SessionManager {
                 None,
               )
               .await
+            } else if crate::agent_backend::is_plugin_protocol_capable(&key.provider_id) {
+              let app_data_dir = self.app_data_dir().await;
+              let backend = crate::agent_backend::resolve_backend(&key.provider_id)
+                .expect("plugin protocol backend");
+              backend
+                .send(crate::agent_backend::BackendSendRequest {
+                  app_data_dir: &app_data_dir,
+                  account_uuid: &key.uuid,
+                  proxy_url: proxy.as_ref(),
+                  timezone: None,
+                  cookie_header: &cookie_header,
+                  prompt: &prompt,
+                  attachments: &[],
+                  thread_id: cached_thread.as_deref(),
+                  dot_profile_dir: None,
+                  progress_tx: None,
+                })
+                .await
             } else if key.provider_id.is_gemini() {
               let gemini_profile_dir = crate::platform::resolve_profiles_dir(&app_data_dir).join(&key.uuid);
               crate::protocol_gemini::send_and_stream_reply(

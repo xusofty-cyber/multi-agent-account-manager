@@ -1,4 +1,4 @@
-export const english = {
+export const english: Record<string, string> = {
   "界面语言": "Language",
   "跟随系统": "System default",
   "纽约": "New York",
@@ -1988,7 +1988,7 @@ export const english = {
   "开启本地 HTTP MCP 服务（仅监听 127.0.0.1，支持外部 Agent 识别在线账号并调用多平台/群聊/笔记，不暴露 Cookie）": "Enable local HTTP MCP server (127.0.0.1 only; lets external agents inspect online accounts and call providers/groups/notes without exposing cookies)",
   "开奖时间：{0}": "Draw Time: {0}",
   "开始时间：{0}": "Start Time: {0}",
-  "开放 Muse 多模态接口（/v1/images/*、/v1/videos、/v1/media/*，支持画幅、4-30s、@Image1/@Video1/@Audio1 与 edit/extend）": "Enable Muse multimodal endpoints (/v1/images/*, /v1/videos, /v1/media/* with aspect ratios, 4-30s, @Image1/@Video1/@Audio1, edit/extend)",
+  "开放 Muse 多模态接口（/v1/images/*、/v1/videos、/v1/media/*，支持多图参考最多 12 张、首尾帧、画幅、4-30s 与 edit/extend）": "Enable Muse multimodal endpoints (/v1/images/*, /v1/videos, /v1/media/* with up to 12 reference images, first/last frame, aspect ratios, 4-30s, edit/extend)",
   "当前到期：{0}": "Current expiry: {0}",
   "当前没有可发送的已登录协议渠道账号，请先完成对应渠道登录。": "No signed-in protocol accounts available. Sign in to a supported channel first.",
   "当有新福利活动或管理员定向发奖时，会第一时间展示在这里": "New giveaways and admin-issued prizes will appear here",

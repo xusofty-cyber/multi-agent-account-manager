@@ -7,6 +7,38 @@ export interface AccountKey {
   uuid: string;
 }
 
+export type PluginBrowser = "both" | "webview" | "fingerprint";
+
+export interface PluginSettingOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+export interface PluginSettingField {
+  key: string;
+  label: string;
+  type: "text" | "secret" | "select" | "boolean" | "number" | string;
+  description?: string;
+  placeholder?: string;
+  defaultValue?: string | null;
+  required?: boolean;
+  options?: PluginSettingOption[];
+}
+
+export interface PluginUiConfig {
+  iconFullBleed?: boolean | null;
+  iconMonoDark?: boolean;
+  accentColor?: string | null;
+  pinToSidebar?: boolean;
+}
+
+export interface PluginAccountSettingsSnapshot {
+  values: Record<string, string>;
+  secretConfigured: string[];
+  dynamicOptions?: Record<string, PluginSettingOption[]>;
+}
+
 export interface ProviderInfo {
   id: ProviderId;
   name: string;
@@ -18,6 +50,20 @@ export interface ProviderInfo {
   callbackOrigins: string[];
   verifiedMethods: string[];
   isCustom?: boolean;
+  isPlugin?: boolean;
+  pluginMode?: string | null;
+  pluginAuthType?: string | null;
+  pluginBrowser?: PluginBrowser | null;
+  loginUrl?: string | null;
+  prefersFingerprintBrowser?: boolean;
+  requireFingerprintBrowser?: boolean;
+  iconDataUrl?: string | null;
+  iconDarkDataUrl?: string | null;
+  iconFullBleed?: boolean | null;
+  iconMonoDark?: boolean;
+  accentColor?: string | null;
+  pinToSidebar?: boolean;
+  pluginSettingsSchema?: PluginSettingField[];
 }
 
 export type CloudSyncProvider =
@@ -1188,7 +1234,7 @@ export interface SponsorsPayload {
   bannerDismissible?: boolean;
   sidebarLayout?: "carousel" | "dual" | string;
   carouselIntervalSec?: number;
-  carouselOrder?: "weight" | "manual" | string;
+  carouselOrder?: "weight" | "manual" | "pinned_random" | "random" | string;
   entryText: string;
   entryBadge: string;
   title: string;

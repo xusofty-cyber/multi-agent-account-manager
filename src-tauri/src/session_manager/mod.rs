@@ -1346,7 +1346,15 @@ impl SessionManager {
       }
     }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
+    crate::extensions::reload_and_sync_plugins(&app_data_dir);
     for acc in &mut loaded.store.accounts {
+      if (acc.provider_id.is_dot()
+        || crate::agent_backend::is_plugin_protocol_capable(&acc.provider_id))
+        && !acc.lightweight_chat
+      {
+        acc.lightweight_chat = true;
+        startup_store_dirty = true;
+      }
       if acc.provider_id.is_dot() && !acc.lightweight_chat {
         acc.lightweight_chat = true;
         startup_store_dirty = true;
@@ -3741,7 +3749,7 @@ impl SessionManager {
       let mgr_gemini = Arc::clone(self);
       let app_gemini = app.clone();
       tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(540));
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(480));
         interval.tick().await;
         loop {
           interval.tick().await;
@@ -3925,7 +3933,7 @@ impl SessionManager {
     }
 
     for key in keys {
-      let deleted = self.delete_profile_for_key(app, &key.uuid).await;
+      let deleted = self.delete_profile_for_key_inner(app, &key, true).await;
       if deleted.is_ok() {
         let mut locked = self.inner.lock().await;
         locked.store.pending_cleanup.retain(|k| k != &key);
@@ -3934,7 +3942,17 @@ impl SessionManager {
     }
   }
 
-  async fn delete_profile_for_key(&self, app: &AppHandle, uuid_str: &str) -> Result<(), String> {
+  async fn delete_profile_for_key_inner(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    clear_plugin_credentials: bool,
+  ) -> Result<(), String> {
+    let uuid_str = key.uuid.as_str();
+    if key.provider_id.is_plugin() {
+      let dir = self.app_data_dir().await;
+      crate::extensions::clear_plugin_account_kv(&dir, &key.provider_id, uuid_str, clear_plugin_credentials)?;
+    }
     #[cfg(desktop)]
     {
       let app_data_dir = {
@@ -5026,6 +5044,22 @@ impl SessionManager {
     Self::apply_desktop_layout_locked(app, &locked);
   }
 
+  fn is_gemini_keepalive_target(provider_id: &ProviderId) -> bool {
+    if provider_id.is_gemini() {
+      return true;
+    }
+    if !provider_id.is_plugin() {
+      return false;
+    }
+    resolve_provider(provider_id).is_some_and(|spec| {
+      spec.info.entry_url.to_ascii_lowercase().contains("gemini.google.com")
+        || spec
+          .allowed_hosts
+          .iter()
+          .any(|h| h.eq_ignore_ascii_case("gemini.google.com"))
+    })
+  }
+
   pub(super) async fn run_gemini_keepalive_tick(self: &Arc<Self>, app: &AppHandle) {
     let targets: Vec<(AccountKey, Option<Url>, PathBuf)> = {
       let locked = self.inner.lock().await;
@@ -5034,7 +5068,7 @@ impl SessionManager {
         .accounts
         .iter()
         .filter(|a| {
-          a.provider_id.is_gemini()
+          Self::is_gemini_keepalive_target(&a.provider_id)
             && a.auth_state == AuthState::Authenticated
             && !crate::protocol_gemini::is_keepalive_paused(&a.uuid)
         })
@@ -5062,6 +5096,7 @@ impl SessionManager {
       let Ok(cookie_header) = self.read_protocol_cookie_header_for_key(app, &key).await else {
         continue;
       };
+      let is_plugin = key.provider_id.is_plugin();
       let outcome = crate::protocol_gemini::keepalive_rotate_once(
         &profile_dir,
         &key.uuid,
@@ -5071,9 +5106,11 @@ impl SessionManager {
       .await;
       match outcome {
         crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) => {
-          self
-            .apply_logged_out_state_with_reason(app, key, 0, "gemini_keepalive_auth_failed")
-            .await;
+          if !is_plugin {
+            self
+              .apply_logged_out_state_with_reason(app, key, 0, "gemini_keepalive_auth_failed")
+              .await;
+          }
         }
         crate::protocol_gemini::GeminiRotateOutcome::TransientError(err) => {
           let mut locked = self.inner.lock().await;
@@ -5082,8 +5119,34 @@ impl SessionManager {
           drop(locked);
           self.emit_snapshot(app, &snap);
         }
-        crate::protocol_gemini::GeminiRotateOutcome::Rotated(_)
-        | crate::protocol_gemini::GeminiRotateOutcome::Unchanged => {
+        crate::protocol_gemini::GeminiRotateOutcome::Rotated(new_1psidts) => {
+          if is_plugin {
+            let merged =
+              crate::protocol_gemini::merge_rotated_cookie_header(&cookie_header, &new_1psidts);
+            let _ = self
+              .upsert_rotated_cookie_quiet(
+                app,
+                &key,
+                "__Secure-1PSIDTS",
+                &new_1psidts,
+                ".google.com",
+                &merged,
+              )
+              .await;
+          }
+          let mut locked = self.inner.lock().await;
+          let should_clear = locked
+            .account_page_errors
+            .get(&key)
+            .is_some_and(|e| e.starts_with("proxy:"));
+          if should_clear {
+            locked.account_page_errors.remove(&key);
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+          }
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::Unchanged => {
           let mut locked = self.inner.lock().await;
           let should_clear = locked
             .account_page_errors
@@ -5099,6 +5162,72 @@ impl SessionManager {
         crate::protocol_gemini::GeminiRotateOutcome::RateLimited => {}
       }
     }
+  }
+
+  pub async fn get_account_record(
+    &self,
+    provider_id: &ProviderId,
+    uuid: &str,
+  ) -> Option<AccountRecord> {
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| &a.provider_id == provider_id && a.uuid == uuid)
+      .cloned()
+  }
+
+  #[cfg_attr(not(all(has_local_extensions, feature = "pro-plugins")), allow(dead_code))]
+  pub(crate) async fn set_notice_and_emit(&self, app: &AppHandle, msg: String) {
+    self.inner.lock().await.notice = Some(msg);
+    self.emit_current_snapshot(app).await;
+  }
+
+  #[cfg_attr(not(all(has_local_extensions, feature = "pro-plugins")), allow(dead_code))]
+  pub(crate) async fn broadcast_after_plugin_change(&self, app: &AppHandle) {
+    #[cfg(desktop)]
+    let mut closed_warm_entries = Vec::new();
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      #[cfg(desktop)]
+      {
+        let stale_keys: Vec<AccountKey> = locked
+          .warm_pool
+          .keys()
+          .filter(|k| {
+            k.provider_id.is_plugin()
+              && !resolve_provider(&k.provider_id).is_some_and(|s| s.info.enabled)
+          })
+          .cloned()
+          .collect();
+        for key in stale_keys {
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            closed_warm_entries.push(entry);
+          }
+        }
+      }
+      if let Some(ref key) = locked.active_slot.as_ref().map(|s| s.account_key.clone()) {
+        if key.provider_id.is_plugin()
+          && !resolve_provider(&key.provider_id).is_some_and(|s| s.info.enabled)
+        {
+          locked.active_slot = None;
+        }
+      }
+      if !resolve_provider(&locked.selected_provider_id).is_some_and(|s| s.info.enabled) {
+        locked.selected_provider_id = ProviderId::muse();
+      }
+      #[cfg(desktop)]
+      if !closed_warm_entries.is_empty() {
+        Self::apply_desktop_layout_locked(app, &locked);
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    #[cfg(desktop)]
+    for entry in closed_warm_entries {
+      Self::close_warm_entry(app, entry);
+    }
+    self.emit_snapshot(app, &snap);
   }
 
   pub fn start_observability_loop(self: &Arc<Self>) {

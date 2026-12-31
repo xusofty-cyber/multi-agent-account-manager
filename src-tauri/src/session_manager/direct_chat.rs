@@ -33,6 +33,202 @@ fn local_brain_display_name() -> &'static str {
 }
 
 impl SessionManager {
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn send_direct_via_fingerprint_cdp(
+    app: &AppHandle,
+    mgr: &Arc<Self>,
+    app_data_dir: &Path,
+    key: &AccountKey,
+    msg_id: &str,
+    prompt: &str,
+    bound_thread_url: Option<&str>,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    use crate::protocol_client::{ProtocolOutcome, ProtocolReply};
+    let entry_url = resolve_provider(&key.provider_id).map(|s| s.info.entry_url);
+    let is_gemini_site = entry_url
+      .as_deref()
+      .is_some_and(|u| u.to_ascii_lowercase().contains("gemini.google.com"));
+    let agent_bound_url = bound_thread_url
+      .map(str::trim)
+      .filter(|u| !u.is_empty() && (u.starts_with("https://") || u.starts_with("http://")))
+      .filter(|u| !is_gemini_site || u.to_ascii_lowercase().contains("/agent"));
+    let preferred_url = agent_bound_url.or(entry_url.as_deref());
+    let handle = match crate::extensions::prepare_fingerprint_group_tab(
+      app,
+      mgr,
+      key,
+      preferred_url,
+      None,
+    )
+    .await
+    {
+      Ok(h) => h,
+      Err(err) => return ProtocolOutcome::FallbackWebView(format!("启动指纹浏览器失败：{err}")),
+    };
+    let mut cur_url = handle.url.clone();
+    if let Some(target_bound) = agent_bound_url {
+      let cur_norm = Url::parse(&cur_url).ok().map(|u| Self::normalize_url_for_thread(&u));
+      let dst_norm = Url::parse(target_bound).ok().map(|u| Self::normalize_url_for_thread(&u));
+      if cur_norm != dst_norm {
+        let _ = crate::extensions::navigate_fingerprint_cdp_tab(
+          handle.port,
+          &handle.tab_id,
+          target_bound,
+        )
+        .await;
+        cur_url = crate::extensions::get_fingerprint_cdp_tab_url(handle.port, &handle.tab_id)
+          .await
+          .unwrap_or_else(|| target_bound.to_string());
+      }
+    }
+    crate::extensions::ensure_fingerprint_tab_mode(handle.port, &handle.tab_id, "agent").await;
+    cur_url = crate::extensions::get_fingerprint_cdp_tab_url(handle.port, &handle.tab_id)
+      .await
+      .unwrap_or(cur_url);
+    let host = Url::parse(&cur_url)
+      .ok()
+      .and_then(|u| u.host_str().map(ToString::to_string))
+      .unwrap_or_default();
+    let adapter = site_adapters::resolve_adapter_for_host(app_data_dir, &host);
+
+    #[cfg(desktop)]
+    {
+      let send_js = build_group_send_js(&adapter, msg_id, prompt);
+      let mut send_res_opt = None;
+      for attempt in 0..24 {
+        let Ok(res) =
+          crate::extensions::eval_fingerprint_cdp_json(handle.port, &handle.tab_id, &send_js).await
+        else {
+          if attempt == 23 {
+            break;
+          }
+          tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+          continue;
+        };
+        let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let status_str = res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+        if ok || status_str != "no_composer" || attempt == 23 {
+          send_res_opt = Some(res);
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+      }
+      let Some(send_res) = send_res_opt else {
+        return ProtocolOutcome::FallbackWebView("指纹浏览器页面未能响应 Agent 发送指令".to_string());
+      };
+      if send_res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+        if matches!(status_str, "logged_out" | "needs_auth") {
+          return ProtocolOutcome::NeedsAuth("请在指纹浏览器中完成该账号登录后重试".to_string());
+        }
+        let err = send_res
+          .get("error")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.trim().is_empty())
+          .unwrap_or("向指纹浏览器发送任务失败");
+        return ProtocolOutcome::FallbackWebView(err.to_string());
+      }
+
+      let poll_js = build_group_poll_js(&adapter, msg_id);
+      let mut last_text = String::new();
+      let mut last_is_transient = false;
+      let mut misses = 0usize;
+      for _ in 0..420 {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        let res = match crate::extensions::eval_fingerprint_cdp_json(
+          handle.port,
+          &handle.tab_id,
+          &poll_js,
+        )
+        .await
+        {
+          Ok(v) => {
+            misses = 0;
+            v
+          }
+          Err(_) => {
+            misses += 1;
+            if misses < 6 {
+              continue;
+            }
+            return ProtocolOutcome::FallbackWebView("指纹浏览器标签页已关闭或连接中断".to_string());
+          }
+        };
+        let state = res.get("state").and_then(|v| v.as_str()).unwrap_or("streaming");
+        let is_transient = res.get("transient").and_then(|v| v.as_bool()).unwrap_or(false);
+        let raw_text = res.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let text = if is_transient {
+          raw_text
+        } else {
+          Self::clean_extracted_reply_text(&raw_text)
+        };
+        match state {
+          "done" => {
+            let final_text = if !text.is_empty() {
+              text
+            } else if !last_is_transient {
+              last_text
+            } else {
+              String::new()
+            };
+            let new_url = if !adapter.thread_url_patterns.is_empty() {
+              crate::extensions::get_fingerprint_cdp_tab_url(handle.port, &handle.tab_id)
+                .await
+                .filter(|u| adapter.thread_url_patterns.iter().any(|p| !p.is_empty() && u.contains(p)))
+            } else {
+              None
+            };
+            let mgr_ck = Arc::clone(mgr);
+            let app_ck = app.clone();
+            let slot_ck = handle.slot_id.clone();
+            let key_ck = key.clone();
+            tauri::async_runtime::spawn(async move {
+              crate::extensions::sync_fingerprint_group_cookies_quiet(
+                &app_ck,
+                &mgr_ck,
+                &slot_ck,
+                &key_ck,
+              )
+              .await;
+            });
+            return ProtocolOutcome::Ok(ProtocolReply {
+              text: final_text,
+              thread_url: new_url,
+              media: Vec::new(),
+            });
+          }
+          "logged_out" | "needs_auth" => {
+            return ProtocolOutcome::NeedsAuth("请在指纹浏览器中完成该账号登录后重试".to_string());
+          }
+          "error" | "stalled_retry" => {
+            let err = res
+              .get("error")
+              .and_then(|v| v.as_str())
+              .filter(|s| !s.trim().is_empty())
+              .unwrap_or("Agent 执行失败");
+            return ProtocolOutcome::FallbackWebView(err.to_string());
+          }
+          _ => {
+            if !is_transient && !text.is_empty() && text != last_text {
+              last_text = text.clone();
+              last_is_transient = false;
+              if let Some(ref tx) = progress_tx {
+                let _ = tx.send(text);
+              }
+            }
+          }
+        }
+      }
+      return ProtocolOutcome::FallbackWebView("等待指纹浏览器 Agent 回复超时，请切到指纹浏览器查看进度".to_string());
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = (adapter, msg_id, prompt, progress_tx);
+      ProtocolOutcome::FallbackWebView("仅桌面端支持指纹浏览器 Agent 模式".to_string())
+    }
+  }
+
   fn is_local_usable_external_agent(store: &AccountsStoreFile, ext: &ExternalAgentRecord) -> bool {
     if cfg!(not(desktop)) && ext.kind == ExternalAgentKind::LocalCli {
       return false;
@@ -188,7 +384,10 @@ impl SessionManager {
     let has_dot_auth = target_key.provider_id.is_dot()
       && (crate::protocol_dot::has_oauth_credentials(&dot_profile_dir)
         || crate::protocol_dot::has_dot_auth_cookie(&cookie_header));
-    if cookie_header.trim().is_empty() && !has_dot_auth {
+    if cookie_header.trim().is_empty()
+      && !has_dot_auth
+      && !crate::agent_backend::uses_cookie_free_auth(&target_key.provider_id)
+    {
       return crate::protocol_client::ProtocolOutcome::NeedsAuth(
         "未检测到该账号的有效登录状态，请先完成登录".to_string(),
       );
@@ -296,9 +495,27 @@ impl SessionManager {
           approval,
         },
       }
+    } else if crate::agent_backend::is_plugin_protocol_capable(&target_key.provider_id) {
+      let app_data_dir = self.app_data_dir().await;
+      let backend = crate::agent_backend::resolve_backend(&target_key.provider_id)
+        .expect("plugin protocol backend");
+      backend
+        .send(crate::agent_backend::BackendSendRequest {
+          app_data_dir: &app_data_dir,
+          account_uuid: &target_key.uuid,
+          proxy_url: proxy_url.as_ref(),
+          timezone: timezone.as_deref(),
+          cookie_header: &cookie_header,
+          prompt,
+          attachments,
+          thread_id: None,
+          dot_profile_dir: None,
+          progress_tx: progress_tx.clone(),
+        })
+        .await
     } else {
       crate::protocol_client::ProtocolOutcome::FallbackWebView(
-        "本地网关仅支持协议账号（Muse / Hark / Cue / 小豆 / Dot）".to_string(),
+        "本地网关仅支持协议账号（Muse / Hark / Cue / 小豆 / Dot / 协议插件）".to_string(),
       )
     };
 
@@ -323,6 +540,9 @@ impl SessionManager {
       || acc.provider_id.is_dot()
       || acc.provider_id.is_gemini()
       || acc.provider_id.is_pickle()
+      || (crate::agent_backend::is_plugin_protocol_capable(&acc.provider_id)
+        && (acc.lightweight_chat || !crate::agent_backend::can_switch_plugin_webview(&acc.provider_id)))
+      || crate::agent_backend::requires_fingerprint_browser(&acc.provider_id)
       || (acc.provider_id.is_xiaodou() && (!cfg!(desktop) || acc.lightweight_chat))
       || (acc.auth_state == AuthState::Authenticated
         && (acc.provider_id.is_hark() || acc.provider_id.is_muse())
@@ -334,6 +554,9 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
   ) -> Result<String, String> {
+    if crate::agent_backend::uses_cookie_free_auth(&key.provider_id) {
+      return Ok(String::new());
+    }
     if key.provider_id.is_cue() {
       return self.read_cue_cookie_header_for_key(app, key).await;
     }
@@ -1010,6 +1233,7 @@ impl SessionManager {
       }
     };
     if cookie_header.trim().is_empty()
+      && !crate::agent_backend::uses_cookie_free_auth(&key.provider_id)
       && (was_authenticated || now_ms().saturating_sub(auth_updated_at_ms) <= 120_000)
     {
       let allow_dot_oauth =
@@ -1477,6 +1701,168 @@ impl SessionManager {
           Err(msg)
         }
       }
+    } else if crate::agent_backend::is_plugin_protocol_capable(&key.provider_id) {
+      let app_data_dir = self.app_data_dir().await;
+      let backend = crate::agent_backend::resolve_backend(&key.provider_id)
+        .expect("plugin protocol backend");
+      let mut effective_cookie = cookie_header.clone();
+      let mut outcome = backend
+        .check_auth(crate::agent_backend::BackendAuthContext {
+          app_data_dir: &app_data_dir,
+          account_uuid: &key.uuid,
+          proxy_url: proxy_url.as_ref(),
+          cookie_header: &effective_cookie,
+        })
+        .await;
+      if matches!(outcome, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
+        #[cfg(desktop)]
+        if let Some(fresh) =
+          crate::extensions::refresh_running_fp_cookies_quiet(app, self, &key).await
+        {
+          if !fresh.trim().is_empty() && fresh != effective_cookie {
+            effective_cookie = fresh;
+            outcome = backend
+              .check_auth(crate::agent_backend::BackendAuthContext {
+                app_data_dir: &app_data_dir,
+                account_uuid: &key.uuid,
+                proxy_url: proxy_url.as_ref(),
+                cookie_header: &effective_cookie,
+              })
+              .await;
+          }
+        }
+        if matches!(outcome, crate::protocol_client::ProtocolOutcome::NeedsAuth(_))
+          && effective_cookie.contains("__Secure-1PSID=")
+        {
+          match crate::protocol_gemini::rotate_cookies_detailed(
+            proxy_url.as_ref(),
+            &effective_cookie,
+          )
+          .await
+          {
+            crate::protocol_gemini::GeminiRotateOutcome::Rotated(new_1psidts) => {
+              let rotated_cookie =
+                crate::protocol_gemini::merge_rotated_cookie_header(&effective_cookie, &new_1psidts);
+              let _ = self
+                .upsert_rotated_cookie_quiet(
+                  app,
+                  &key,
+                  "__Secure-1PSIDTS",
+                  &new_1psidts,
+                  ".google.com",
+                  &rotated_cookie,
+                )
+                .await;
+              effective_cookie = rotated_cookie;
+              outcome = backend
+                .check_auth(crate::agent_backend::BackendAuthContext {
+                  app_data_dir: &app_data_dir,
+                  account_uuid: &key.uuid,
+                  proxy_url: proxy_url.as_ref(),
+                  cookie_header: &effective_cookie,
+                })
+                .await;
+            }
+            crate::protocol_gemini::GeminiRotateOutcome::TransientError(err) => {
+              outcome = crate::protocol_client::ProtocolOutcome::FallbackWebView(err);
+            }
+            _ => {}
+          }
+        }
+        #[cfg(desktop)]
+        if matches!(outcome, crate::protocol_client::ProtocolOutcome::NeedsAuth(_))
+          && was_authenticated
+          && !crate::extensions::is_fp_browser_recently_opened(&key, 25_000)
+        {
+          if let Some(fresh) =
+            crate::extensions::silent_headless_refresh_fp_cookies(app, self, &key).await
+          {
+            if !fresh.trim().is_empty() {
+              effective_cookie = fresh;
+              outcome = backend
+                .check_auth(crate::agent_backend::BackendAuthContext {
+                  app_data_dir: &app_data_dir,
+                  account_uuid: &key.uuid,
+                  proxy_url: proxy_url.as_ref(),
+                  cookie_header: &effective_cookie,
+                })
+                .await;
+            }
+          }
+        }
+      }
+      match outcome {
+        crate::protocol_client::ProtocolOutcome::Ok(auth_st) => {
+          let quota = backend
+            .fetch_quota(crate::agent_backend::BackendAuthContext {
+              app_data_dir: &app_data_dir,
+              account_uuid: &key.uuid,
+              proxy_url: proxy_url.as_ref(),
+              cookie_header: &effective_cookie,
+            })
+            .await;
+          let _ = self
+            .apply_detected_metadata(
+              app,
+              key.clone(),
+              0,
+              auth_st.display_name,
+              None,
+              auth_st.avatar_url,
+              quota.as_ref().and_then(|q| q.summary.clone()),
+              quota.as_ref().and_then(|q| q.remaining_percent),
+              None,
+            )
+            .await;
+          #[cfg(target_os = "macos")]
+          self.refresh_account_cookie_expiry(app, key.clone(), emit_notice).await;
+          let mut locked = self.inner.lock().await;
+          locked.account_page_errors.remove(&key);
+          if emit_notice {
+            locked.notice = Some("已同步插件协议账号状态".to_string());
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+          #[cfg(desktop)]
+          if !emit_notice && crate::extensions::is_fp_browser_recently_opened(&key, 25_000) {
+            return Ok(self.get_snapshot().await);
+          }
+          self
+            .apply_logged_out_state_with_reason(app, key, 0, "plugin_refresh_needs_auth")
+            .await;
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(msg);
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+          crate::observability::log_account_audit(
+            key.provider_id.as_str(),
+            &key.uuid,
+            "refresh_status",
+            "proxy_error",
+            &msg,
+          );
+          let mut locked = self.inner.lock().await;
+          locked.account_page_errors.insert(key, format!("proxy:{msg}"));
+          if emit_notice {
+            locked.notice = Some(msg);
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
+      }
     } else if key.provider_id.is_gemini() {
       match crate::protocol_gemini::resolve_session_info(
         &profile_dir,
@@ -1805,6 +2191,55 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    if provider_id.is_plugin() {
+      if !crate::agent_backend::can_switch_plugin_webview(&provider_id) {
+        return Err("该插件不支持切换 WebView 登录".to_string());
+      }
+      let key = AccountKey { provider_id, uuid };
+      let (active, previous) = {
+        let mut locked = self.inner.lock().await;
+        let account = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+        let previous = account.lightweight_chat;
+        account.lightweight_chat = enabled;
+        locked.pending_open_urls.remove(&key);
+        (
+          locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.account_key == key),
+          previous,
+        )
+      };
+      if active || (cfg!(mobile) && !enabled) {
+        if let Err(error) = self
+          .switch_account(app, key.provider_id.as_str(), &key.uuid)
+          .await
+        {
+          let mut locked = self.inner.lock().await;
+          if let Some(account) = locked.store.accounts.iter_mut().find(|a| {
+            a.provider_id == key.provider_id
+              && a.uuid == key.uuid
+              && a.lightweight_chat == enabled
+          }) {
+            account.lightweight_chat = previous;
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          return Err(error);
+        }
+      } else if enabled {
+        self.refresh_lightweight_account_status(app, key, true).await?;
+      }
+      let snap = self.get_snapshot().await;
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
+    }
     if !provider_id.is_hark()
       && !provider_id.is_muse()
       && !provider_id.is_xiaodou()
@@ -2469,6 +2904,7 @@ impl SessionManager {
       && !provider_id.is_gemini()
       && !provider_id.is_pickle()
       && !provider_id.is_external()
+      && !crate::agent_backend::is_plugin_protocol_capable(&provider_id)
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
     }
@@ -2692,6 +3128,14 @@ impl SessionManager {
             chat_ref.active_topic_title = Some(prof.name.clone());
           }
         }
+      }
+      if crate::agent_backend::is_plugin_protocol_capable(&key.provider_id) {
+        let want_agent = cfg!(desktop)
+          && crate::extensions::plugin_account_prefers_fp_agent_mode(&locked.app_data_dir, &key);
+        Self::sync_plugin_direct_mode_topic_locked(
+          &mut locked.store.cue_direct_chats[pos],
+          want_agent,
+        );
       }
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
@@ -3137,7 +3581,10 @@ impl SessionManager {
     let has_dot_auth = target_key.provider_id.is_dot()
       && (crate::protocol_dot::has_oauth_credentials(&dot_profile_dir)
         || crate::protocol_dot::has_dot_auth_cookie(&cookie_header));
-    if cookie_header.trim().is_empty() && !has_dot_auth {
+    if cookie_header.trim().is_empty()
+      && !has_dot_auth
+      && !crate::agent_backend::uses_cookie_free_auth(&target_key.provider_id)
+    {
       return DirectOutcomeData::Protocol {
         target_key: target_key.clone(),
         proxy_url,
@@ -3270,6 +3717,24 @@ impl SessionManager {
           approval,
         },
       }
+    } else if crate::agent_backend::is_plugin_protocol_capable(&target_key.provider_id) {
+      let app_data_dir = mgr.app_data_dir().await;
+      let backend = crate::agent_backend::resolve_backend(&target_key.provider_id)
+        .expect("plugin protocol backend");
+      backend
+        .send(crate::agent_backend::BackendSendRequest {
+          app_data_dir: &app_data_dir,
+          account_uuid: &target_key.uuid,
+          proxy_url: proxy_url.as_ref(),
+          timezone: timezone.as_deref(),
+          cookie_header: &cookie_header,
+          prompt: prompt_for_proto,
+          attachments,
+          thread_id: bound_thread_url,
+          dot_profile_dir: None,
+          progress_tx: Some(prog_tx.clone()),
+        })
+        .await
     } else {
       let _cue_guard = mgr.acquire_cue_ws_turn(&target_key.uuid).await;
       match crate::protocol_cue::send_and_stream_reply_with_meta(
@@ -3895,7 +4360,7 @@ impl SessionManager {
       } else if key.provider_id.is_pickle() {
         !crate::protocol_pickle::has_credentials(&dot_profile_dir)
       } else {
-        cookie_header.trim().is_empty()
+        (cookie_header.trim().is_empty() && !crate::agent_backend::uses_cookie_free_auth(&key.provider_id))
           || (key.provider_id.is_cue()
             && crate::protocol_cue::extract_cue_token(&cookie_header).is_none())
           || (key.provider_id.is_xiaodou()
@@ -4213,6 +4678,65 @@ impl SessionManager {
               None,
             )
             .await
+          } else if crate::agent_backend::is_plugin_protocol_capable(&key.provider_id) {
+            let app_data_dir = mgr.app_data_dir().await;
+            let plg_prompt = context_prompt.as_deref().unwrap_or(&content);
+            let use_fp_agent = cfg!(desktop)
+              && crate::extensions::plugin_account_prefers_fp_agent_mode(&app_data_dir, &key)
+              && crate::extensions::can_use_fingerprint_group_turn(&app_handle, &key).await;
+            if use_fp_agent {
+              Self::send_direct_via_fingerprint_cdp(
+                &app_handle,
+                &mgr,
+                &app_data_dir,
+                &key,
+                &assistant_msg_id,
+                plg_prompt,
+                bound_thread_url.as_deref(),
+                Some(prog_tx.clone()),
+              )
+              .await
+            } else {
+              #[cfg(desktop)]
+              {
+                if let Ok(Some(fresh_cookie)) = tokio::time::timeout(
+                  std::time::Duration::from_secs(3),
+                  crate::extensions::refresh_running_fp_cookies_quiet(&app_handle, &mgr, &key),
+                )
+                .await
+                {
+                  if !fresh_cookie.trim().is_empty() {
+                    effective_cookie_header = fresh_cookie;
+                  }
+                }
+                if crate::extensions::take_fp_browser_recently_opened(&key, 10 * 60 * 1000) {
+                  crate::extensions::invalidate_plugin_session_tokens(
+                    &app_data_dir,
+                    &key.provider_id,
+                    &key.uuid,
+                  );
+                }
+              }
+              let backend = crate::agent_backend::resolve_backend(&key.provider_id)
+                .expect("plugin protocol backend");
+              let protocol_thread_id = bound_thread_url
+                .as_deref()
+                .filter(|u| !u.to_ascii_lowercase().contains("/agent"));
+              backend
+                .send(crate::agent_backend::BackendSendRequest {
+                  app_data_dir: &app_data_dir,
+                  account_uuid: &key.uuid,
+                  proxy_url: proxy_url.as_ref(),
+                  timezone: timezone.as_deref(),
+                  cookie_header: &effective_cookie_header,
+                  prompt: plg_prompt,
+                  attachments: &attachments,
+                  thread_id: protocol_thread_id,
+                  dot_profile_dir: None,
+                  progress_tx: Some(prog_tx.clone()),
+                })
+                .await
+            }
           } else if key.provider_id.is_gemini() {
             let g_prompt = context_prompt.as_deref().unwrap_or(&content);
             crate::protocol_gemini::send_and_stream_reply(
@@ -4727,6 +5251,7 @@ impl SessionManager {
       && !provider_id.is_gemini()
       && !provider_id.is_pickle()
       && !provider_id.is_external()
+      && !crate::agent_backend::is_plugin_protocol_capable(&provider_id)
     {
       return Err("该服务暂不支持原生协议单聊".to_string());
     }
@@ -6124,6 +6649,150 @@ impl SessionManager {
       }
       _ => "历史话题".to_string(),
     }
+  }
+
+  pub(super) const PLUGIN_AGENT_TOPIC_ID: &str = "plugin-mode-agent";
+
+  pub(super) fn sync_plugin_direct_mode_topic_locked(
+    chat: &mut CueDirectChatRecord,
+    want_agent: bool,
+  ) {
+    if want_agent {
+      if chat.active_topic_id.as_deref() != Some(Self::PLUGIN_AGENT_TOPIC_ID) {
+        if !chat.messages.is_empty() || chat.thread_url.is_some() {
+          let topic_id = chat
+            .active_topic_id
+            .take()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("topic-{}", Uuid::new_v4().simple()));
+          let title = chat
+            .active_topic_title
+            .take()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Self::build_topic_title_from_messages(&chat.messages));
+          let archived = DirectChatTopic {
+            id: topic_id.clone(),
+            title,
+            thread_url: chat.thread_url.take(),
+            last_remote_event_id: chat.last_remote_event_id.take(),
+            updated_at_ms: now_ms(),
+            messages: std::mem::take(&mut chat.messages),
+          };
+          chat.archived_topics.retain(|t| t.id != topic_id);
+          chat.archived_topics.insert(0, archived);
+          if chat.archived_topics.len() > 30 {
+            chat.archived_topics.truncate(30);
+          }
+        } else {
+          chat.active_topic_id = None;
+          chat.active_topic_title = None;
+          chat.thread_url = None;
+          chat.last_remote_event_id = None;
+        }
+        if let Some(pos) = chat
+          .archived_topics
+          .iter()
+          .position(|t| t.id == Self::PLUGIN_AGENT_TOPIC_ID)
+        {
+          let restored = chat.archived_topics.remove(pos);
+          chat.active_topic_id = Some(restored.id);
+          chat.active_topic_title = Some(restored.title);
+          chat.thread_url = restored.thread_url;
+          chat.last_remote_event_id = restored.last_remote_event_id;
+          chat.messages = restored.messages;
+        } else {
+          chat.active_topic_id = Some(Self::PLUGIN_AGENT_TOPIC_ID.to_string());
+          chat.active_topic_title = Some("任务 · Agent".to_string());
+          chat.thread_url = None;
+          chat.last_remote_event_id = None;
+          chat.messages.clear();
+        }
+      }
+    } else if chat.active_topic_id.as_deref() == Some(Self::PLUGIN_AGENT_TOPIC_ID) {
+      if !chat.messages.is_empty() || chat.thread_url.is_some() {
+        let archived = DirectChatTopic {
+          id: Self::PLUGIN_AGENT_TOPIC_ID.to_string(),
+          title: chat
+            .active_topic_title
+            .take()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "任务 · Agent".to_string()),
+          thread_url: chat.thread_url.take(),
+          last_remote_event_id: chat.last_remote_event_id.take(),
+          updated_at_ms: now_ms(),
+          messages: std::mem::take(&mut chat.messages),
+        };
+        chat
+          .archived_topics
+          .retain(|t| t.id != Self::PLUGIN_AGENT_TOPIC_ID);
+        chat.archived_topics.insert(0, archived);
+        if chat.archived_topics.len() > 30 {
+          chat.archived_topics.truncate(30);
+        }
+      }
+      if let Some(pos) = chat
+        .archived_topics
+        .iter()
+        .position(|t| t.id != Self::PLUGIN_AGENT_TOPIC_ID)
+      {
+        let restored = chat.archived_topics.remove(pos);
+        chat.active_topic_id = Some(restored.id);
+        chat.active_topic_title = Some(restored.title);
+        chat.thread_url = restored.thread_url;
+        chat.last_remote_event_id = restored.last_remote_event_id;
+        chat.messages = restored.messages;
+      } else {
+        chat.active_topic_id = Some(format!("topic-{}", Uuid::new_v4().simple()));
+        chat.active_topic_title = None;
+        chat.thread_url = None;
+        chat.last_remote_event_id = None;
+        chat.messages.clear();
+      }
+    }
+  }
+
+  pub async fn switch_plugin_direct_mode_topic(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    mode: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider)
+      .filter(|p| p.is_plugin())
+      .ok_or_else(|| "无效的插件服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let want_agent = mode.trim().eq_ignore_ascii_case("agent");
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let pos = locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .position(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
+            && c.account_uuid == uuid
+        })
+        .unwrap_or_else(|| {
+          locked.store.cue_direct_chats.push(CueDirectChatRecord {
+            provider_id: Some(provider_id.clone()),
+            account_uuid: uuid.clone(),
+            thread_url: None,
+            last_remote_event_id: None,
+            active_topic_id: None,
+            active_topic_title: None,
+            archived_topics: Vec::new(),
+            messages: Vec::new(),
+          });
+          locked.store.cue_direct_chats.len() - 1
+        });
+      Self::sync_plugin_direct_mode_topic_locked(&mut locked.store.cue_direct_chats[pos], want_agent);
+      locked.persist_metadata()?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
   }
 
   pub(super) fn bind_cue_chat_to_role(chat: &mut CueDirectChatRecord, prof: &crate::storage::CueAgentProfile) {

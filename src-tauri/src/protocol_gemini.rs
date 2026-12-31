@@ -413,7 +413,12 @@ pub async fn rotate_cookies_detailed(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> GeminiRotateOutcome {
-  let client = match build_protocol_http_client(proxy_url, 20) {
+  let effective_proxy = proxy_url.cloned().or_else(|| {
+    url::Url::parse(GEMINI_ROTATE_URL)
+      .ok()
+      .and_then(|u| crate::proxy_bridge::detect_system_proxy_for_upstream(&u))
+  });
+  let client = match build_protocol_http_client(effective_proxy.as_ref(), 20) {
     Ok(c) => c,
     Err(e) => return GeminiRotateOutcome::TransientError(e),
   };

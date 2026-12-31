@@ -1,8 +1,13 @@
 import { english } from "./locales/en";
+import { getAgentPluginsBridge } from "./extensions/plugin_bridge";
 
 export type AppLanguage = "zh-CN" | "en";
 
 const LANGUAGE_STORAGE_KEY = "maam_language";
+const _bridge = getAgentPluginsBridge();
+if (_bridge?.englishEntries) {
+  Object.assign(english, _bridge.englishEntries);
+}
 const translations: Readonly<Record<string, string>> = english;
 
 export function isChineseLocale(raw?: string | null): boolean {

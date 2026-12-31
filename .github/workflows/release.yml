@@ -541,9 +541,34 @@ jobs:
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: |
+          extra_args=()
+          if [ "${{ steps.pro_overlay.outputs.enabled }}" = "true" ]; then
+            extra_args+=(--features pro-plugins)
+            NDK_LLVM="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+            export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$NDK_LLVM/sysroot -target aarch64-linux-android24"
+            libclang_dir=""
+            for cand in "$NDK_LLVM/lib" /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu; do
+              if compgen -G "$cand/libclang.so*" >/dev/null; then
+                libclang_dir="$cand"
+                break
+              fi
+            done
+            if [ -z "$libclang_dir" ]; then
+              sudo apt-get update && sudo apt-get install -y libclang-dev
+              for cand in /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu; do
+                if compgen -G "$cand/libclang.so*" >/dev/null; then
+                  libclang_dir="$cand"
+                  break
+                fi
+              done
+            fi
+            if [ -n "$libclang_dir" ]; then
+              export LIBCLANG_PATH="$libclang_dir"
+            fi
+          fi
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --target aarch64 --ci; then
+            if npm run tauri -- android build --debug --apk --target aarch64 --ci "${extra_args[@]}"; then
               ok=1
               break
             fi
@@ -564,9 +589,34 @@ jobs:
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: |
+          extra_args=()
+          if [ "${{ steps.pro_overlay.outputs.enabled }}" = "true" ]; then
+            extra_args+=(--features pro-plugins)
+            NDK_LLVM="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+            export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$NDK_LLVM/sysroot -target aarch64-linux-android24"
+            libclang_dir=""
+            for cand in "$NDK_LLVM/lib" /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu; do
+              if compgen -G "$cand/libclang.so*" >/dev/null; then
+                libclang_dir="$cand"
+                break
+              fi
+            done
+            if [ -z "$libclang_dir" ]; then
+              sudo apt-get update && sudo apt-get install -y libclang-dev
+              for cand in /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu; do
+                if compgen -G "$cand/libclang.so*" >/dev/null; then
+                  libclang_dir="$cand"
+                  break
+                fi
+              done
+            fi
+            if [ -n "$libclang_dir" ]; then
+              export LIBCLANG_PATH="$libclang_dir"
+            fi
+          fi
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --apk --target aarch64 --ci; then
+            if npm run tauri -- android build --apk --target aarch64 --ci "${extra_args[@]}"; then
               ok=1
               break
             fi

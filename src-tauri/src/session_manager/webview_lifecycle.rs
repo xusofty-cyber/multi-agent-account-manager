@@ -846,7 +846,8 @@ impl SessionManager {
                 || a.provider_id.is_muse()
                 || a.provider_id.is_xiaodou()
                 || a.provider_id.is_dot()
-                || a.provider_id.is_gemini())
+                || a.provider_id.is_gemini()
+                || crate::agent_backend::is_plugin_protocol_capable(&a.provider_id))
           })
           .map(|a| AccountKey {
             provider_id: a.provider_id.clone(),
@@ -1069,7 +1070,8 @@ impl SessionManager {
                   || a.provider_id.is_muse()
                   || a.provider_id.is_xiaodou()
                   || a.provider_id.is_dot()
-                  || a.provider_id.is_gemini())
+                  || a.provider_id.is_gemini()
+                  || crate::agent_backend::is_plugin_protocol_capable(&a.provider_id))
             })
             .map(|a| AccountKey {
               provider_id: a.provider_id.clone(),
@@ -1175,6 +1177,7 @@ impl SessionManager {
           (key.provider_id.is_xiaodou()
             || key.provider_id.is_dot()
             || key.provider_id.is_gemini()
+            || crate::agent_backend::is_plugin_protocol_capable(&key.provider_id)
             || (cfg!(mobile) && (key.provider_id.is_hark() || key.provider_id.is_muse())))
             && acc.lightweight_chat
             && acc.auth_state != AuthState::Authenticated,
@@ -1190,20 +1193,27 @@ impl SessionManager {
       self.trigger_cloud_pull_on_resume(app, 25_000);
     }
     if needs_cue_probe {
-      let cookie_header = self
-        .read_cue_cookie_header_for_key(app, &key)
-        .await
-        .unwrap_or_default();
-      if crate::protocol_cue::extract_cue_token(&cookie_header).is_some() {
-        let _ = self.refresh_cue_account_status(app, &key.uuid).await;
-      }
+      let mgr_bg = Arc::clone(self);
+      let app_bg = app.clone();
+      let key_bg = key.clone();
+      tauri::async_runtime::spawn(async move {
+        let cookie_header = mgr_bg
+          .read_cue_cookie_header_for_key(&app_bg, &key_bg)
+          .await
+          .unwrap_or_default();
+        if crate::protocol_cue::extract_cue_token(&cookie_header).is_some() {
+          let _ = mgr_bg.refresh_cue_account_status(&app_bg, &key_bg.uuid).await;
+        }
+      });
     } else if needs_lw_probe {
-      let _ = self
-        .refresh_lightweight_account_status(app, key.clone(), false)
-        .await;
-    }
-    if (needs_cue_probe || needs_lw_probe) && self.current_seq.load(Ordering::SeqCst) != next_seq {
-      return Ok(self.get_snapshot().await);
+      let mgr_bg = Arc::clone(self);
+      let app_bg = app.clone();
+      let key_bg = key.clone();
+      tauri::async_runtime::spawn(async move {
+        let _ = mgr_bg
+          .refresh_lightweight_account_status(&app_bg, key_bg, false)
+          .await;
+      });
     }
 
     #[cfg(desktop)]
@@ -1388,16 +1398,18 @@ impl SessionManager {
             Self::apply_desktop_layout_locked(app, &locked);
             let snap = Self::snapshot_from_locked(&locked);
             drop(locked);
-            if key.provider_id.is_cue() {
+            if key.provider_id.is_cue() && !needs_cue_probe {
               let mgr_bg = Arc::clone(self);
               let app_bg = app.clone();
               let uuid_bg = key.uuid.clone();
               tauri::async_runtime::spawn(async move {
                 let _ = mgr_bg.refresh_cue_account_status(&app_bg, &uuid_bg).await;
               });
-            } else if (key.provider_id.is_xiaodou()
-              || key.provider_id.is_dot()
-              || key.provider_id.is_gemini())
+            } else if !needs_lw_probe
+              && (key.provider_id.is_xiaodou()
+                || key.provider_id.is_dot()
+                || key.provider_id.is_gemini()
+                || crate::agent_backend::is_plugin_protocol_capable(&key.provider_id))
               && acc.auth_state == AuthState::Authenticated
             {
               let mgr_bg = Arc::clone(self);
@@ -4219,7 +4231,14 @@ impl SessionManager {
       let Some(uuid) = normalize_uuid(raw_uuid) else {
         return Ok(());
       };
-      if provider_id.is_external() || provider_id.is_cue() || provider_id.is_xiaodou() || provider_id.is_dot() || provider_id.is_gemini() {
+      if provider_id.is_external()
+        || provider_id.is_cue()
+        || provider_id.is_xiaodou()
+        || provider_id.is_dot()
+        || provider_id.is_gemini()
+        || crate::agent_backend::is_plugin_protocol_capable(&provider_id)
+        || crate::agent_backend::requires_fingerprint_browser(&provider_id)
+      {
         return Ok(());
       }
       if !resolve_provider(&provider_id).is_some_and(|s| s.info.enabled) {
@@ -4302,7 +4321,14 @@ impl SessionManager {
             HashSet::new()
           };
           let is_eligible_cold = |a: &&AccountRecord| {
-            if a.provider_id.is_cue() || a.provider_id.is_xiaodou() || a.provider_id.is_dot() || a.provider_id.is_gemini() || a.lightweight_chat {
+            if a.provider_id.is_cue()
+              || a.provider_id.is_xiaodou()
+              || a.provider_id.is_dot()
+              || a.provider_id.is_gemini()
+              || crate::agent_backend::is_plugin_protocol_capable(&a.provider_id)
+              || crate::agent_backend::requires_fingerprint_browser(&a.provider_id)
+              || a.lightweight_chat
+            {
               return false;
             }
             if !resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled) {
@@ -5999,7 +6025,8 @@ impl SessionManager {
         || key.provider_id.is_muse()
         || key.provider_id.is_xiaodou()
         || key.provider_id.is_dot()
-        || key.provider_id.is_gemini())
+        || key.provider_id.is_gemini()
+        || crate::agent_backend::is_plugin_protocol_capable(&key.provider_id))
     {
       return true;
     }

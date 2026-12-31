@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "0.9.19"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.85"
 homepage = "https://diehao.ldjx7.qzz.io"
@@ -8,6 +8,9 @@ homepage = "https://diehao.ldjx7.qzz.io"
 [lib]
 name = "multi_agent_account_manager_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+pro-plugins = ["dep:rquickjs", "dep:zeroize", "dep:keyring", "dep:jni", "dep:ndk-context"]
 
 [build-dependencies]
 tauri-build = { version = "=2.7.5", features = [] }
@@ -43,8 +46,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
+zeroize = { version = "1", optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"], optional = true }
 tauri = { version = "=2.12.6", features = ["unstable", "tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2.3.2"
@@ -59,9 +64,13 @@ arboard = { version = "3.6.1", default-features = false, features = ["image-data
 libloading = "=0.7.4"
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "bindgen"], optional = true }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+libloading = "=0.7.4"
+jni = { version = "0.21", optional = true }
+ndk-context = { version = "0.1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -71,10 +80,17 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["objc2-app-kit", "WKHTTPCookieStore", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "block2"] }
 
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"], optional = true }
 tauri-runtime = "=2.12.3"
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Variant", "Win32_System_Ole", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis"] }
 wry = { version = "=0.57.2", default-features = false }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"], optional = true }
 
 [profile.release]
 strip = true

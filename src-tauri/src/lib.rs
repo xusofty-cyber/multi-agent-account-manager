@@ -1,3 +1,4 @@
+mod agent_backend;
 #[cfg(desktop)]
 mod browser_bridge;
 mod cookie_vault;
@@ -1536,6 +1537,23 @@ async fn clear_direct_chat(
     return Err("仅账号管理页可以开启新对话".to_string());
   }
   mgr.clear_direct_chat(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn switch_plugin_direct_mode_topic(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  mode: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换对话模式".to_string());
+  }
+  mgr
+    .switch_plugin_direct_mode_topic(&app, &provider_id, &uuid, &mode)
+    .await
 }
 
 #[tauri::command]
@@ -6049,6 +6067,7 @@ pub fn run() {
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
+      switch_plugin_direct_mode_topic,
       cancel_direct_message,
       retry_direct_message,
       export_chat_markdown,

@@ -8965,8 +8965,17 @@ button.group-round-chip {
   background: var(--wx-list-hover);
 }
 
-.wx-chat-row.active {
+.wx-chat-row.active,
+.wx-chat-row.switching,
+.wx-chat-row.active:hover,
+.wx-chat-row.switching:hover {
   background: var(--wx-list-active);
+  box-shadow: inset 3px 0 0 var(--wx-accent);
+}
+
+.wx-chat-row.active .wx-chat-name,
+.wx-chat-row.switching .wx-chat-name {
+  font-weight: 600;
 }
 
 .wx-chat-row.is-selected {
@@ -10396,10 +10405,21 @@ button.group-round-chip {
 }
 
 .wx-contact-row.active,
-.wx-desktop .wx-contact-row.account-row.active {
+.wx-contact-row.switching,
+.wx-contact-row.active:hover,
+.wx-contact-row.switching:hover,
+.wx-desktop .wx-contact-row.account-row.active,
+.wx-desktop .wx-contact-row.account-row.switching,
+.wx-desktop .wx-contact-row.account-row.active:hover,
+.wx-desktop .wx-contact-row.account-row.switching:hover {
   background: var(--wx-list-active);
   border: none;
-  box-shadow: none;
+  box-shadow: inset 3px 0 0 var(--wx-accent);
+}
+
+.wx-contact-row.active .wx-contact-name,
+.wx-contact-row.switching .wx-contact-name {
+  font-weight: 600;
 }
 
 .wx-row-ops {
@@ -14194,7 +14214,7 @@ body.wx-col-resizing * {
   --wx-rail-active: var(--primary);
   --wx-list-bg: var(--glass-surface);
   --wx-list-hover: var(--lg-item-hover);
-  --wx-list-active: color-mix(in srgb, var(--primary) 13%, rgba(255, 255, 255, 0.52));
+  --wx-list-active: color-mix(in srgb, var(--primary) 16%, rgba(255, 255, 255, 0.72));
   --wx-stage-bg: var(--glass-surface);
   --wx-header-bg: var(--lg-item-bg);
   --wx-drawer-bg: var(--lg-item-bg);
@@ -14218,7 +14238,7 @@ body.wx-col-resizing * {
   --wx-rail-active: var(--primary);
   --wx-list-bg: var(--glass-surface);
   --wx-list-hover: var(--lg-item-hover);
-  --wx-list-active: color-mix(in srgb, var(--primary) 22%, var(--lg-item-bg));
+  --wx-list-active: color-mix(in srgb, var(--primary) 26%, var(--lg-item-bg));
   --wx-stage-bg: var(--glass-surface);
   --wx-header-bg: var(--lg-item-bg);
   --wx-drawer-bg: var(--lg-item-bg);
@@ -14476,7 +14496,7 @@ body.wx-col-resizing * {
   z-index: 0;
 }
 
-[data-lg-goo="true"] > .lg-lens-layer {
+[data-lg-goo="true"][data-lg-animating="true"] > .lg-lens-layer {
   filter: url(#lg-goo-filter);
 }
 
@@ -14517,8 +14537,8 @@ body.wx-col-resizing * {
   box-shadow: none !important;
 }
 
-[data-lg-lens-axis] .wx-rail-icon,
-[data-lg-lens-axis] .settings-nav-dot {
+[data-lg-lens-axis][data-lg-animating="true"] .wx-rail-icon,
+[data-lg-lens-axis][data-lg-animating="true"] .settings-nav-dot {
   transition: transform 90ms linear;
   will-change: transform;
 }

@@ -712,6 +712,11 @@ impl reqwest::dns::Resolve for MediaDnsResolver {
   }
 }
 
+#[cfg_attr(not(all(has_local_extensions, feature = "pro-plugins")), allow(dead_code))]
+pub(crate) fn public_dns_resolver() -> std::sync::Arc<dyn reqwest::dns::Resolve> {
+  std::sync::Arc::new(MediaDnsResolver)
+}
+
 pub fn is_provider_first_party_media_url(
   provider_id: &crate::providers::ProviderId,
   raw: &str,
@@ -731,6 +736,9 @@ pub fn is_provider_first_party_media_url(
   else {
     return false;
   };
+  if provider_id.is_plugin() {
+    return crate::extensions::is_plugin_media_download_host(provider_id, &host);
+  }
   let domains: &[&str] = match provider_id.as_str() {
     "muse" => &[
       "muse.ai",

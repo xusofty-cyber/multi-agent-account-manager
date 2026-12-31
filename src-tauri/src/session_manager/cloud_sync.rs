@@ -366,6 +366,7 @@ impl SessionManager {
             muse_video_max_switches: Some(s.muse_video_max_switches),
             user_avatar_url: s.user_avatar_url.clone(),
           }),
+          installed_plugins: crate::extensions::export_synced_plugin_refs(&locked.app_data_dir),
         })
       } else {
         None
@@ -571,6 +572,17 @@ impl SessionManager {
     include_full_config: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
     let include_proxy = include_proxy || include_full_config;
+    let synced_plugin_refs: Vec<crate::storage::SyncedPluginRef> = payload
+      .app_config
+      .as_ref()
+      .map(|c| c.installed_plugins.clone())
+      .unwrap_or_default();
+    let plugin_reconcile = if !synced_plugin_refs.is_empty() {
+      let app_data_dir = self.app_data_dir().await;
+      crate::extensions::reconcile_synced_plugins(&app_data_dir, &synced_plugin_refs).await
+    } else {
+      crate::extensions::SyncPluginReconcileSummary::default()
+    };
     let mut added_accounts = 0usize;
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
@@ -803,7 +815,7 @@ impl SessionManager {
         let Some(norm_uuid) = normalize_uuid(&incoming.uuid) else {
           continue;
         };
-        if resolve_provider(&incoming.provider_id).is_none() {
+        if resolve_provider(&incoming.provider_id).is_none() && !incoming.provider_id.is_plugin() {
           continue;
         }
         incoming.uuid = norm_uuid.clone();
@@ -1043,6 +1055,7 @@ impl SessionManager {
             && !existing.provider_id.is_dot()
             && !existing.provider_id.is_gemini()
             && !existing.provider_id.is_xiaodou()
+            && !crate::agent_backend::is_plugin_protocol_capable(&existing.provider_id)
           {
             existing.lightweight_chat = true;
           }
@@ -2036,6 +2049,12 @@ impl SessionManager {
       if merged_proxy_pools > 0 {
         notice.push_str(&format!("，合并 {} 个代理池", merged_proxy_pools));
       }
+      if !plugin_reconcile.auto_installed.is_empty() {
+        notice.push_str(&format!("，自动同步 {} 个插件", plugin_reconcile.auto_installed.len()));
+      }
+      if !plugin_reconcile.pending_manual.is_empty() {
+        notice.push_str(&format!("，待手动安装插件：{}", plugin_reconcile.pending_manual.join("、")));
+      }
       if let Some(error) = proxy_sync_error {
         notice.push_str(&format!("，代理池启动失败（{error}）"));
       }
@@ -2111,6 +2130,7 @@ impl SessionManager {
               || key.provider_id.is_gemini()
               || key.provider_id.is_hark()
               || key.provider_id.is_muse()
+              || crate::agent_backend::is_plugin_protocol_capable(&key.provider_id)
             {
               let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(15),

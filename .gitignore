@@ -29,8 +29,6 @@ sync-server/data
 .pro-overlay/
 src-tauri/src/extensions_local/pro.env
 src-tauri/tauri.desktop.pro.conf.json
-
-
 # ==============================================================================
 # Agent Harness local runtime & machine-specific ignores
 # ==============================================================================
@@ -55,3 +53,6 @@ src-tauri/tauri.desktop.pro.conf.json
 
 # Temporary logs & scratch
 scratch/
+
+src/extensions/local/
+src-tauri/plugins/account-session/android/src/main/java/com/ldjx/accountmanager/DapCredentials.kt

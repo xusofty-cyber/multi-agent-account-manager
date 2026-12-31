@@ -4876,14 +4876,19 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
     const needlePrefix = needleFull.length > 24 ? needleFull.slice(0, 24) : needleFull;
     const headFull = job.promptHead || '';
     const headPrefix = headFull.length > 24 ? headFull.slice(0, 24) : headFull;
-    const matchesPromptSig = (txt) => Boolean(
-      txt && (
-        (needleFull && txt.includes(needleFull))
-        || (needlePrefix.length >= 6 && txt.includes(needlePrefix))
-        || (headFull && txt.includes(headFull))
-        || (headPrefix.length >= 8 && txt.includes(headPrefix))
-      )
-    );
+    const matchesPromptSig = (txt) => {
+      if (!txt) return false;
+      const nTxt = normWs(txt);
+      const matchExactOrInc = (needle, prefix) => {
+        if (!needle) return false;
+        const nNeedle = normWs(needle);
+        if (nNeedle.length < 8) {
+          return nTxt === nNeedle;
+        }
+        return txt.includes(needle) || (prefix.length >= 8 && txt.includes(prefix));
+      };
+      return matchExactOrInc(needleFull, needlePrefix) || matchExactOrInc(headFull, headPrefix);
+    };
     if (needlePrefix || headPrefix || hasNewMarker) {
       for (let i = allNodes.length - 1; i >= 0; i--) {
         const el = allNodes[i];
@@ -5070,7 +5075,9 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
           if (!rawElText || matchesPromptSig(rawElText)) continue;
           if (job.baselineSet && job.baselineSet.has(rawElText.slice(0, 220))) continue;
           let t = rawElText;
-          if (t.startsWith(promptNorm)) t = t.slice(promptNorm.length).trim();
+          if (promptNorm.length >= 6 && t.startsWith(promptNorm) && /^[\r\n]/.test(t.slice(promptNorm.length))) {
+            t = t.slice(promptNorm.length).trim();
+          }
           t = cleanChrome(t);
           if (!t || isSameAsPrompt(t) || isOldBaselineText(t)) continue;
           candidateText = t;
@@ -5082,8 +5089,18 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         let sliceStart = -1;
         if (hasNewMarker && markerIdx >= 0) {
           sliceStart = markerIdx + endMarker.length;
-        } else if (hasNewNeedle && needleIdx >= 0) {
+        } else if (hasNewNeedle && needleIdx >= 0 && job.promptNeedle && job.promptNeedle.length >= 8) {
           sliceStart = needleIdx + job.promptNeedle.length;
+        } else if (hasNewNeedle && job.promptNeedle && job.promptNeedle.length > 0 && job.promptNeedle.length < 8) {
+          const lines = fullMain.split(/\r?\n/);
+          let pos = 0;
+          for (let li = 0; li < lines.length; li++) {
+            const line = lines[li];
+            if (line.trim() === job.promptNeedle.trim()) {
+              sliceStart = pos + line.length;
+            }
+            pos += line.length + 1;
+          }
         }
         if (sliceStart >= 0) {
           const after = cleanChrome(fullMain.slice(sliceStart));
