@@ -223,6 +223,8 @@ fn extract_uri_password(parsed: &Url) -> String {
 pub(crate) fn sanitize_singbox_outbound(ob: &mut serde_json::Map<String, Value>) {
   ob.remove("detour");
   ob.remove("bind_interface");
+  ob.remove("inet4_bind_address");
+  ob.remove("inet6_bind_address");
   ob.remove("protect_path");
   ob.remove("routing_mark");
 
@@ -1651,7 +1653,70 @@ pub async fn fetch_subscription_nodes(source: &str) -> Result<Vec<SubscriptionNo
 pub struct TunDetection {
   pub detected_tun_iface: Option<String>,
   pub physical_iface: Option<String>,
+  pub physical_ipv4: Option<String>,
   pub capability_warning: Option<String>,
+}
+
+#[cfg(any(desktop, test))]
+static LAST_ACTIVE_BYPASS: std::sync::OnceLock<std::sync::Mutex<Option<(String, Option<String>)>>> =
+  std::sync::OnceLock::new();
+#[cfg(any(desktop, test))]
+static LAST_TUN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(desktop, test))]
+static LAST_DIRECT_DOH_SERVER: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+  std::sync::OnceLock::new();
+
+#[cfg(any(desktop, test))]
+pub(crate) fn get_last_bypass_iface() -> Option<String> {
+  LAST_ACTIVE_BYPASS.get().and_then(|m| {
+    m.lock()
+      .ok()
+      .and_then(|g| g.as_ref().map(|(name, _)| name.clone()))
+  })
+}
+
+#[cfg(any(desktop, test))]
+pub(crate) fn lookup_cached_physical_ipv4(iface: &str) -> Option<String> {
+  LAST_ACTIVE_BYPASS.get().and_then(|m| {
+    m.lock().ok().and_then(|g| {
+      g.as_ref()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(iface))
+        .and_then(|(_, ip)| ip.clone())
+    })
+  })
+}
+
+#[cfg(any(desktop, test))]
+fn set_cached_active_bypass(bypass: Option<(String, Option<String>)>) {
+  let lock = LAST_ACTIVE_BYPASS.get_or_init(|| std::sync::Mutex::new(None));
+  if let Ok(mut g) = lock.lock() {
+    *g = bypass;
+  }
+}
+
+#[cfg(any(desktop, test))]
+fn set_cached_tun_active(active: bool) {
+  LAST_TUN_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(any(desktop, test))]
+pub(crate) fn is_cached_tun_active() -> bool {
+  LAST_TUN_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(any(desktop, test))]
+fn set_cached_direct_doh_server(server: Option<String>) {
+  let lock = LAST_DIRECT_DOH_SERVER.get_or_init(|| std::sync::Mutex::new(None));
+  if let Ok(mut g) = lock.lock() {
+    *g = server;
+  }
+}
+
+#[cfg(any(desktop, test))]
+pub(crate) fn get_cached_direct_doh_server() -> Option<String> {
+  LAST_DIRECT_DOH_SERVER
+    .get()
+    .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
 }
 
 #[cfg(any(desktop, test))]
@@ -1701,12 +1766,41 @@ fn is_non_physical_iface(name: &str) -> bool {
   }
   const PREFIXES: &[&str] = &[
     "lo", "ppp", "bridge", "feth", "gif", "stf", "docker", "br-", "virbr", "veth", "awdl", "llw",
-    "anpi", "ap",
+    "anpi", "ap", "tap-",
   ];
   if PREFIXES.iter().any(|p| low.starts_with(p)) {
     return true;
   }
-  low.contains("virtual") || low.contains("loopback")
+  const SUBSTRINGS: &[&str] = &[
+    "virtual",
+    "loopback",
+    "vethernet",
+    "hyper-v",
+    "default switch",
+    "wsl",
+    "vmware",
+    "vmnet",
+    "virtualbox",
+    "vbox",
+    "npcap",
+    "bluetooth",
+    "teredo",
+    "isatap",
+    "6to4",
+    "pseudo",
+    "wintun",
+    "zerotier",
+    "tailscale",
+    "wireguard",
+    "clash",
+    "mihomo",
+    "singbox",
+    "sing-box",
+    "meta",
+    "nekoray",
+    "v2ray",
+  ];
+  SUBSTRINGS.iter().any(|s| low.contains(s))
 }
 
 #[cfg(any(desktop, test))]
@@ -1825,6 +1919,7 @@ pub fn parse_macos_scutil_nwi(output: &str, default_route_iface: Option<&str>) -
   TunDetection {
     detected_tun_iface: detected_tun,
     physical_iface: physical,
+    physical_ipv4: None,
     capability_warning: None,
   }
 }
@@ -1921,6 +2016,7 @@ pub fn parse_macos_tun_detection_netstat(netstat_output: &str) -> TunDetection {
   TunDetection {
     detected_tun_iface: detected_tun,
     physical_iface: physical,
+    physical_ipv4: None,
     capability_warning: None,
   }
 }
@@ -1975,12 +2071,14 @@ pub fn parse_linux_tun_detection(stdout: &str, has_cap_net_raw: bool) -> TunDete
     return TunDetection {
       detected_tun_iface: Some(tun_iface),
       physical_iface: None,
+      physical_ipv4: None,
       capability_warning: Some("当前非 root 且缺少 CAP_NET_RAW 权限，无法绑定物理网卡绕过 TUN".to_string()),
     };
   }
   TunDetection {
     detected_tun_iface: Some(tun_iface),
     physical_iface: best_default.map(|(_, iface)| iface).or(fallback_phys),
+    physical_ipv4: None,
     capability_warning: None,
   }
 }
@@ -2099,16 +2197,41 @@ fn bypass_dns_tag_for_server(server: Option<&str>, ipv4_route: bool) -> &'static
 }
 
 #[cfg(any(desktop, mobile, test))]
-fn build_dns_config_with_mode(
+fn build_dns_config_for_tun(
   has_bypass: bool,
   _bypass_dns_server: Option<&str>,
   enable_ipv6: bool,
   ipv4_route: bool,
   allow_local: bool,
+  tun_active: bool,
+  direct_doh_server: Option<&str>,
 ) -> Value {
   let strategy = resolve_domain_strategy(enable_ipv6, ipv4_route);
   let (direct_tag, mut servers) = if ipv4_route {
-    if allow_local {
+    if !has_bypass && tun_active && !allow_local {
+      if let Some(doh_ip) = direct_doh_server.map(str::trim).filter(|s| !s.is_empty()) {
+        (
+          "direct_dns",
+          vec![json!({
+            "type": "https",
+            "tag": "direct_dns",
+            "server": doh_ip,
+            "server_port": 443,
+            "path": "/dns-query",
+            "detour": "direct"
+          })],
+        )
+      } else {
+        (
+          "direct_dns",
+          vec![json!({
+            "type": "local",
+            "tag": "direct_dns",
+            "detour": "direct"
+          })],
+        )
+      }
+    } else if allow_local {
       (
         "direct_dns",
         vec![json!({
@@ -2124,6 +2247,29 @@ fn build_dns_config_with_mode(
           "type": "udp",
           "tag": "direct_dns",
           "server": "223.5.5.5",
+          "detour": "direct"
+        })],
+      )
+    }
+  } else if !has_bypass && tun_active && !allow_local {
+    if let Some(doh_ip) = direct_doh_server.map(str::trim).filter(|s| !s.is_empty()) {
+      (
+        "direct_dns_v6",
+        vec![json!({
+          "type": "https",
+          "tag": "direct_dns_v6",
+          "server": doh_ip,
+          "server_port": 443,
+          "path": "/dns-query",
+          "detour": "direct"
+        })],
+      )
+    } else {
+      (
+        "direct_dns_v6",
+        vec![json!({
+          "type": "local",
+          "tag": "direct_dns_v6",
           "detour": "direct"
         })],
       )
@@ -2188,6 +2334,38 @@ fn build_dns_config_with_mode(
     "final": direct_tag,
     "strategy": strategy
   })
+}
+
+#[cfg(any(desktop, mobile, test))]
+fn build_dns_config_with_mode(
+  has_bypass: bool,
+  bypass_dns_server: Option<&str>,
+  enable_ipv6: bool,
+  ipv4_route: bool,
+  allow_local: bool,
+) -> Value {
+  #[cfg(any(desktop, test))]
+  let tun_active = is_cached_tun_active();
+  #[cfg(not(any(desktop, test)))]
+  let tun_active = false;
+  #[cfg(any(desktop, test))]
+  let direct_doh_server = get_cached_direct_doh_server();
+  #[cfg(not(any(desktop, test)))]
+  let direct_doh_server: Option<String> = None;
+  let effective_allow_local = if cfg!(target_os = "windows") && tun_active && !has_bypass {
+    false
+  } else {
+    allow_local
+  };
+  build_dns_config_for_tun(
+    has_bypass,
+    bypass_dns_server,
+    enable_ipv6,
+    ipv4_route,
+    effective_allow_local,
+    tun_active,
+    direct_doh_server.as_deref(),
+  )
 }
 
 #[cfg(any(desktop, mobile, test))]
@@ -2327,11 +2505,33 @@ async fn query_udp_upstream(upstream: &str, query: &[u8]) -> Option<Vec<u8>> {
     format!("{stripped}:53")
   };
   let bind_addr = if addr.starts_with('[') {
-    "[::]:0"
+    "[::]:0".to_string()
   } else {
-    "0.0.0.0:0"
+    #[cfg(desktop)]
+    {
+      if let Some(iface) = get_last_bypass_iface() {
+        lookup_cached_physical_ipv4(&iface)
+          .filter(|_| cfg!(target_os = "windows"))
+          .map(|ip| format!("{ip}:0"))
+          .unwrap_or_else(|| "0.0.0.0:0".to_string())
+      } else {
+        "0.0.0.0:0".to_string()
+      }
+    }
+    #[cfg(not(desktop))]
+    {
+      "0.0.0.0:0".to_string()
+    }
   };
-  let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+  let std_sock = std::net::UdpSocket::bind(&bind_addr).ok()?;
+  #[cfg(desktop)]
+  {
+    if let Some(iface) = get_last_bypass_iface() {
+      let _ = desktop_runtime::bind_udp_socket_to_iface(&std_sock, &iface, !addr.starts_with('['));
+    }
+  }
+  std_sock.set_nonblocking(true).ok()?;
+  let sock = tokio::net::UdpSocket::from_std(std_sock).ok()?;
   sock.connect(&addr).await.ok()?;
   tokio::time::timeout(Duration::from_secs(3), sock.send(query))
     .await
@@ -2621,7 +2821,7 @@ pub fn build_manual_proxy_outbound(
   if let Some(d) = detour.map(str::trim).filter(|s| !s.is_empty()) {
     out.insert("detour".to_string(), json!(d));
   } else if let Some(iface) = bind_interface.map(str::trim).filter(|s| !s.is_empty()) {
-    out.insert("bind_interface".to_string(), json!(iface));
+    apply_bypass_target_to_outbound(&mut out, SingboxBypassTarget::Interface(iface));
   }
 
   Ok(Value::Object(out))
@@ -2724,13 +2924,35 @@ pub enum SingboxBypassTarget<'a> {
 }
 
 #[cfg(any(desktop, mobile, test))]
+pub(crate) fn apply_singbox_bypass_fields(
+  ob: &mut serde_json::Map<String, Value>,
+  iface: &str,
+  ipv4: Option<&str>,
+) {
+  ob.insert("bind_interface".to_string(), json!(iface));
+  if cfg!(target_os = "windows") || cfg!(test) {
+    if let Some(ip) = ipv4.map(str::trim).filter(|s| !s.is_empty()) {
+      ob.insert("inet4_bind_address".to_string(), json!(ip));
+    }
+  }
+}
+
+#[cfg(any(desktop, mobile, test))]
 fn apply_bypass_target_to_outbound(
   ob: &mut serde_json::Map<String, Value>,
   target: SingboxBypassTarget<'_>,
 ) {
   match target {
     SingboxBypassTarget::Interface(iface) => {
-      ob.insert("bind_interface".to_string(), json!(iface));
+      #[cfg(any(desktop, test))]
+      let ipv4 = if cfg!(target_os = "windows") {
+        lookup_cached_physical_ipv4(iface)
+      } else {
+        None
+      };
+      #[cfg(not(any(desktop, test)))]
+      let ipv4: Option<String> = None;
+      apply_singbox_bypass_fields(ob, iface, ipv4.as_deref());
     }
     SingboxBypassTarget::ProtectPath(path) => {
       ob.insert("protect_path".to_string(), json!(path));
@@ -3068,7 +3290,7 @@ pub fn build_singbox_test_config_with_dns(
     let resolver_tag = custom_tag.as_deref().unwrap_or(active_tag);
     apply_outbound_domain_resolver(&mut ob, resolver_tag, domain_strategy);
     if let Some(iface) = bypass_iface {
-      ob.insert("bind_interface".to_string(), json!(iface));
+      apply_bypass_target_to_outbound(&mut ob, SingboxBypassTarget::Interface(iface));
     }
     outbounds.push(Value::Object(ob));
   }
@@ -3078,12 +3300,12 @@ pub fn build_singbox_test_config_with_dns(
     "domain_resolver": direct_resolver,
   }));
   if let Some(iface) = bypass_iface {
-    outbounds.push(json!({
-      "type": "direct",
-      "tag": "direct_bypass",
-      "bind_interface": iface,
-      "domain_resolver": bypass_resolver,
-    }));
+    let mut bypass_direct = serde_json::Map::new();
+    bypass_direct.insert("type".to_string(), json!("direct"));
+    bypass_direct.insert("tag".to_string(), json!("direct_bypass"));
+    apply_bypass_target_to_outbound(&mut bypass_direct, SingboxBypassTarget::Interface(iface));
+    bypass_direct.insert("domain_resolver".to_string(), bypass_resolver.clone());
+    outbounds.push(Value::Object(bypass_direct));
   }
 
   let route = match bypass_iface {
@@ -3918,7 +4140,7 @@ mod desktop_runtime {
 
   pub fn has_bypass_route_changed() -> bool {
     if SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
-      || !ACTIVE_BYPASS_REQUIRED.load(Ordering::Relaxed)
+      || (!cfg!(target_os = "windows") && !ACTIVE_BYPASS_REQUIRED.load(Ordering::Relaxed))
     {
       return false;
     }
@@ -3982,6 +4204,7 @@ mod desktop_runtime {
                     return TunDetection {
                       detected_tun_iface: det.detected_tun_iface.or(ndet.detected_tun_iface),
                       physical_iface: ndet.physical_iface,
+                      physical_ipv4: None,
                       capability_warning: None,
                     };
                   }
@@ -4013,10 +4236,14 @@ mod desktop_runtime {
     #[cfg(target_os = "windows")]
     {
       use windows::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetIfEntry2, GetIpForwardTable2, MIB_IF_ROW2, MIB_IPFORWARD_TABLE2,
+        FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
+        GetUnicastIpAddressTable, InitializeIpInterfaceEntry, MIB_IF_ROW2,
+        MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_TABLE,
       };
       use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-      use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
+      use windows::Win32::Networking::WinSock::{
+        IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC,
+      };
 
       const IF_TYPE_PROP_VIRTUAL: u32 = 53;
       const IF_TYPE_TUNNEL: u32 = 131;
@@ -4029,7 +4256,7 @@ mod desktop_runtime {
         let table = &*table_ptr;
         let rows = std::slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize);
         let mut detected_tun: Option<String> = None;
-        let mut best_phys: Option<((bool, u32), String)> = None;
+        let mut best_phys: Option<((bool, u32), String, u64, u32)> = None;
 
         for row in rows {
           let family = row.DestinationPrefix.Prefix.si_family;
@@ -4096,10 +4323,19 @@ mod desktop_runtime {
           };
           if valid_gw {
             let is_v4 = family == AF_INET;
-            let metric = row.Metric;
-            let rank = (!is_v4, metric);
-            if best_phys.as_ref().is_none_or(|(r, _)| rank < *r) {
-              best_phys = Some((rank, alias));
+            let mut ip_if_row = MIB_IPINTERFACE_ROW::default();
+            InitializeIpInterfaceEntry(&mut ip_if_row);
+            ip_if_row.Family = family;
+            ip_if_row.InterfaceLuid = row.InterfaceLuid;
+            let iface_metric = if GetIpInterfaceEntry(&mut ip_if_row).0 == 0 {
+              ip_if_row.Metric
+            } else {
+              0
+            };
+            let total_metric = row.Metric.saturating_add(iface_metric);
+            let rank = (!is_v4, total_metric);
+            if best_phys.as_ref().is_none_or(|(r, _, _, _)| rank < *r) {
+              best_phys = Some((rank, alias, row.InterfaceLuid.Value, row.InterfaceIndex));
             }
           }
         }
@@ -4107,9 +4343,43 @@ mod desktop_runtime {
         if detected_tun.is_none() {
           return TunDetection::default();
         }
+        let (physical_iface, physical_ipv4) = if let Some((_, alias, luid_val, if_idx)) = best_phys {
+          let mut preferred_ip: Option<String> = None;
+          let mut fallback_ip: Option<String> = None;
+          let mut addr_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+          if GetUnicastIpAddressTable(AF_INET, &mut addr_ptr).0 == 0 && !addr_ptr.is_null() {
+            let addr_table = &*addr_ptr;
+            let addrs = std::slice::from_raw_parts(
+              addr_table.Table.as_ptr(),
+              addr_table.NumEntries as usize,
+            );
+            for a in addrs {
+              if a.InterfaceLuid.Value != luid_val && a.InterfaceIndex != if_idx {
+                continue;
+              }
+              let b = a.Address.Ipv4.sin_addr.S_un.S_un_b;
+              let ip = std::net::Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+              if ip.is_unspecified() || ip.is_loopback() || ip.is_link_local() {
+                continue;
+              }
+              if a.DadState == IpDadStatePreferred {
+                preferred_ip = Some(ip.to_string());
+                break;
+              }
+              if fallback_ip.is_none() {
+                fallback_ip = Some(ip.to_string());
+              }
+            }
+            FreeMibTable(addr_ptr.cast());
+          }
+          (Some(alias), preferred_ip.or(fallback_ip))
+        } else {
+          (None, None)
+        };
         return TunDetection {
           detected_tun_iface: detected_tun,
-          physical_iface: best_phys.map(|(_, n)| n),
+          physical_iface,
+          physical_ipv4,
           capability_warning: None,
         };
       }
@@ -4148,7 +4418,7 @@ mod desktop_runtime {
       .unwrap_or_default()
   }
 
-  fn bind_udp_socket_to_iface(sock: &std::net::UdpSocket, iface: &str, ipv4: bool) -> bool {
+  pub(super) fn bind_udp_socket_to_iface(sock: &std::net::UdpSocket, iface: &str, ipv4: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
       use std::ffi::CString;
@@ -4264,7 +4534,95 @@ mod desktop_runtime {
     p
   }
 
-  async fn precheck_bypass_dns_and_link(bypass_iface: &str, ipv4_route: bool) -> Option<String> {
+  #[cfg(target_os = "windows")]
+  fn bind_tcp_socket_to_iface(sock: &tokio::net::TcpSocket, iface: &str, ipv4: bool) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows::core::PCWSTR;
+    use windows::Win32::NetworkManagement::IpHelper::{
+      ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+    };
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows::Win32::Networking::WinSock::{
+      setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET,
+    };
+    let wide: Vec<u16> = iface.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut luid = NET_LUID_LH::default();
+    if unsafe { ConvertInterfaceAliasToLuid(PCWSTR(wide.as_ptr()), &mut luid) }.0 != 0 {
+      return false;
+    }
+    let mut idx: u32 = 0;
+    if unsafe { ConvertInterfaceLuidToIndex(&luid, &mut idx) }.0 != 0 || idx == 0 {
+      return false;
+    }
+    let (level, opt, bytes) = if ipv4 {
+      (IPPROTO_IP.0, IP_UNICAST_IF, idx.to_be_bytes())
+    } else {
+      (IPPROTO_IPV6.0, IPV6_UNICAST_IF, idx.to_ne_bytes())
+    };
+    unsafe { setsockopt(SOCKET(sock.as_raw_socket() as usize), level, opt, Some(&bytes)) == 0 }
+  }
+
+  #[cfg(target_os = "windows")]
+  async fn precheck_tcp_bypass(bypass_iface: &str, physical_ipv4: Option<&str>) -> bool {
+    let Some(ip_str) = physical_ipv4.map(str::trim).filter(|s| !s.is_empty()) else {
+      return false;
+    };
+    let Ok(local_ip) = ip_str.parse::<std::net::Ipv4Addr>() else {
+      return false;
+    };
+    let targets: [&str; 4] = [
+      "223.5.5.5:443",
+      "119.29.29.29:443",
+      "223.6.6.6:443",
+      "1.1.1.1:443",
+    ];
+    let mut set: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
+    for target in targets {
+      let iface = bypass_iface.to_string();
+      let addr_s = target.to_string();
+      set.spawn(async move {
+        let Ok(remote) = addr_s.parse::<std::net::SocketAddr>() else {
+          return false;
+        };
+        let Ok(sock) = tokio::net::TcpSocket::new_v4() else {
+          return false;
+        };
+        if !bind_tcp_socket_to_iface(&sock, &iface, true) {
+          return false;
+        }
+        if sock
+          .bind(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(local_ip),
+            0,
+          ))
+          .is_err()
+        {
+          return false;
+        }
+        sock.connect(remote).await.is_ok()
+      });
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let mut ok = false;
+    while !set.is_empty() {
+      match tokio::time::timeout_at(deadline, set.join_next()).await {
+        Ok(Some(Ok(true))) => {
+          ok = true;
+          break;
+        }
+        Ok(Some(_)) => continue,
+        _ => break,
+      }
+    }
+    set.abort_all();
+    ok
+  }
+
+  async fn precheck_bypass_dns_and_link(
+    bypass_iface: &str,
+    ipv4_route: bool,
+    physical_ipv4: Option<&str>,
+  ) -> Option<String> {
     let servers: &[(&str, &str)] = if ipv4_route {
       &[
         ("223.5.5.5", "223.5.5.5:53"),
@@ -4282,10 +4640,27 @@ mod desktop_runtime {
       let iface = bypass_iface.to_string();
       let ip_s = ip.to_string();
       let addr_s = addr.to_string();
+      let local_v4 = physical_ipv4.map(str::to_string);
       let tx_id = 0x51a0u16.wrapping_add(idx as u16);
       set.spawn(async move {
-        let bind_addr = if ipv4_route { "0.0.0.0:0" } else { "[::]:0" };
-        let std_sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+        let bind_addr = if ipv4_route {
+          #[cfg(target_os = "windows")]
+          {
+            local_v4
+              .as_deref()
+              .map(|v| format!("{v}:0"))
+              .unwrap_or_else(|| "0.0.0.0:0".to_string())
+          }
+          #[cfg(not(target_os = "windows"))]
+          {
+            let _ = local_v4;
+            "0.0.0.0:0".to_string()
+          }
+        } else {
+          let _ = local_v4;
+          "[::]:0".to_string()
+        };
+        let std_sock = std::net::UdpSocket::bind(&bind_addr).ok()?;
         if !bind_udp_socket_to_iface(&std_sock, &iface, ipv4_route) {
           return None;
         }
@@ -4315,6 +4690,50 @@ mod desktop_runtime {
       }
     }
     set.abort_all();
+    #[cfg(target_os = "windows")]
+    if winner.is_some() && ipv4_route && !precheck_tcp_bypass(bypass_iface, physical_ipv4).await {
+      return None;
+    }
+    winner
+  }
+
+  async fn precheck_direct_doh_server(ipv4_route: bool) -> Option<String> {
+    let candidates: &[(&str, &str)] = if ipv4_route {
+      &[
+        ("223.5.5.5", "223.5.5.5:443"),
+        ("1.1.1.1", "1.1.1.1:443"),
+        ("8.8.8.8", "8.8.8.8:443"),
+      ]
+    } else {
+      &[
+        ("2400:3200::1", "[2400:3200::1]:443"),
+        ("2606:4700:4700::1111", "[2606:4700:4700::1111]:443"),
+      ]
+    };
+    let mut set: tokio::task::JoinSet<Option<String>> = tokio::task::JoinSet::new();
+    for &(ip, addr) in candidates {
+      let ip_s = ip.to_string();
+      let addr_s = addr.to_string();
+      set.spawn(async move {
+        tokio::net::TcpStream::connect(&addr_s)
+          .await
+          .ok()
+          .map(|_| ip_s)
+      });
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+    let mut winner = None;
+    while !set.is_empty() {
+      match tokio::time::timeout_at(deadline, set.join_next()).await {
+        Ok(Some(Ok(Some(ip)))) => {
+          winner = Some(ip);
+          break;
+        }
+        Ok(Some(_)) => continue,
+        _ => break,
+      }
+    }
+    set.abort_all();
     winner
   }
 
@@ -4325,6 +4744,7 @@ mod desktop_runtime {
     let _ = enable_ipv6;
     let ipv4_route = has_ipv4_route();
     let det = detect_tun_and_physical_async().await;
+    set_cached_tun_active(det.detected_tun_iface.is_some());
     let mut warnings = Vec::new();
     let mut active_bypass_iface: Option<String> = None;
     let mut chosen_dns: Option<String> = None;
@@ -4337,7 +4757,9 @@ mod desktop_runtime {
         warnings.push(cap_warn.clone());
         "bypass_fallback".to_string()
       } else if let Some(ref phys) = det.physical_iface {
-        if let Some(dns_ip) = precheck_bypass_dns_and_link(phys, ipv4_route).await {
+        if let Some(dns_ip) =
+          precheck_bypass_dns_and_link(phys, ipv4_route, det.physical_ipv4.as_deref()).await
+        {
           active_bypass_iface = Some(phys.clone());
           chosen_dns = Some(dns_ip);
           "bypassed".to_string()
@@ -4353,11 +4775,32 @@ mod desktop_runtime {
       "no_tun".to_string()
     };
 
+    if let Some(ref iface) = active_bypass_iface {
+      set_cached_active_bypass(Some((iface.clone(), det.physical_ipv4.clone())));
+      set_cached_direct_doh_server(None);
+    } else {
+      set_cached_active_bypass(None);
+      if cfg!(target_os = "windows") && det.detected_tun_iface.is_some() {
+        let doh_ip = precheck_direct_doh_server(ipv4_route).await;
+        set_cached_direct_doh_server(doh_ip);
+      } else {
+        set_cached_direct_doh_server(None);
+      }
+    }
+
     let dns_mode = if active_bypass_iface.is_some() {
       let chosen = chosen_dns
         .as_deref()
         .unwrap_or(if ipv4_route { "223.5.5.5" } else { "2400:3200::1" });
       Some(format!("bypass-udp({chosen})"))
+    } else if cfg!(target_os = "windows") && det.detected_tun_iface.is_some() {
+      if let Some(doh_ip) = get_cached_direct_doh_server() {
+        Some(format!("doh-anti-fakeip({doh_ip})"))
+      } else if ipv4_route {
+        Some("local".to_string())
+      } else {
+        Some("local-v6".to_string())
+      }
     } else if ipv4_route {
       Some("local".to_string())
     } else {
@@ -4474,7 +4917,7 @@ mod desktop_runtime {
         .iter()
         .any(|cs| cs.relay_override.as_ref().is_some_and(|r| r.bypass_tun));
     ACTIVE_BYPASS_REQUIRED.store(any_bypass, Ordering::Relaxed);
-    let route_fp = if any_bypass {
+    let route_fp = if any_bypass || cfg!(target_os = "windows") {
       Some(probe_default_route_fingerprint())
     } else {
       None
@@ -4482,16 +4925,38 @@ mod desktop_runtime {
     let (bypass_iface, bypass_dns_server) = if any_bypass {
       let (iface, dns, _diag) = evaluate_bypass_diag(true, relay.enable_ipv6).await;
       (iface, dns)
+    } else if cfg!(target_os = "windows") {
+      let _ = evaluate_bypass_diag(false, relay.enable_ipv6).await;
+      (None, None)
     } else {
+      set_cached_active_bypass(None);
+      set_cached_direct_doh_server(None);
       (None, None)
     };
+    let active_bypass_ipv4 = bypass_iface
+      .as_deref()
+      .and_then(lookup_cached_physical_ipv4);
 
     let mut hasher = Sha256::new();
     hasher.update(if relay.enable_ipv6 { b"v6:1\n" } else { b"v6:0\n" });
     hasher.update(if has_ipv4_route() { b"v4:1\n" } else { b"v4:0\n" });
+    hasher.update(if is_cached_tun_active() {
+      b"tun:1\n"
+    } else {
+      b"tun:0\n"
+    });
     hasher.update(bypass_iface.as_deref().unwrap_or("").as_bytes());
     hasher.update(b"\n");
+    hasher.update(active_bypass_ipv4.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\n");
     hasher.update(bypass_dns_server.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\n");
+    hasher.update(
+      get_cached_direct_doh_server()
+        .as_deref()
+        .unwrap_or("")
+        .as_bytes(),
+    );
     hasher.update(b"\n");
     for (pid, node, bypass) in &flat_items {
       hasher.update(pid.as_bytes());
@@ -6267,6 +6732,47 @@ default            192.168.1.1        UGScIg                en0
       let _ = std::fs::remove_file(&tmp);
       assert!(status.success(), "sing-box check failed for 2-hop chain config");
     }
+  }
+
+  #[test]
+  fn windows_tun_virtual_iface_filter_and_dual_bind_and_antifakeip_dns() {
+    for virt in [
+      "vEthernet (Default Switch)",
+      "vEthernet (WSL)",
+      "VMware Network Adapter VMnet8",
+      "VirtualBox Host-Only Ethernet Adapter",
+      "Npcap Loopback Adapter",
+      "Bluetooth Network Connection",
+    ] {
+      assert!(is_non_physical_iface(virt), "should exclude virtual adapter: {virt}");
+    }
+    assert!(!is_non_physical_iface("Ethernet"));
+    assert!(!is_non_physical_iface("WLAN"));
+
+    let mut ob = serde_json::Map::new();
+    apply_singbox_bypass_fields(&mut ob, "WLAN", Some("192.168.1.23"));
+    assert_eq!(ob.get("bind_interface"), Some(&json!("WLAN")));
+    assert_eq!(ob.get("inet4_bind_address"), Some(&json!("192.168.1.23")));
+
+    let dns = build_dns_config_for_tun(false, None, false, true, false, true, Some("1.1.1.1"));
+    let servers = dns["servers"].as_array().unwrap();
+    assert!(servers.iter().all(|s| s["type"] != "local"));
+    assert_eq!(servers[0]["type"], "https");
+    assert_eq!(servers[0]["server"], "1.1.1.1");
+
+    let dns_fallback = build_dns_config_for_tun(false, None, false, true, false, true, None);
+    let fallback_servers = dns_fallback["servers"].as_array().unwrap();
+    assert_eq!(fallback_servers[0]["type"], "local");
+
+    set_cached_active_bypass(Some(("WLAN".to_string(), Some("192.168.1.23".to_string()))));
+    assert_eq!(get_last_bypass_iface().as_deref(), Some("WLAN"));
+    assert_eq!(
+      lookup_cached_physical_ipv4("WLAN").as_deref(),
+      Some("192.168.1.23")
+    );
+    set_cached_active_bypass(None);
+    assert!(get_last_bypass_iface().is_none());
+    assert!(lookup_cached_physical_ipv4("WLAN").is_none());
   }
 
   #[test]

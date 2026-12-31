@@ -5513,6 +5513,34 @@ function isImeComposingKeyEvent(ev: KeyboardEvent): boolean {
   );
 }
 let lastRenderedUpdateStage: string | null = null;
+type SyncProgressEvent = {
+  op: string;
+  stage: string;
+  message: string;
+  percent: number;
+  done: boolean;
+};
+type PeerAccountAuthSummary = {
+  providerId: string;
+  uuid: string;
+  alias: string;
+  authState: string;
+  authUpdatedAtMs: number;
+  cookieCount: number;
+  cookieExpiresAtMs?: number | null;
+};
+type PeerDeviceAccountReport = {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  reportedAtMs: number;
+  accounts: PeerAccountAuthSummary[];
+};
+let syncLiveProgress: SyncProgressEvent | null = null;
+let peerAccountReports: PeerDeviceAccountReport[] = [];
+let peerAccountStatusBusy = false;
+let syncForceBusy = false;
+let syncForceTargetDevice = "";
 const copyingCookies = new Set<string>();
 let downloadToast: DownloadNoticeEvent | null = null;
 let downloadToastTimer: number | undefined;
@@ -6411,6 +6439,12 @@ function shuffleSponsorsForDisplay(items: SponsorItem[]): SponsorItem[] {
     return shuffleArrayInPlace([...items]);
   }
   if (order === "pinned_random") {
+    const featuredItems = items.filter((it) => Boolean(it.featured));
+    if (featuredItems.length > 0) {
+      featuredItems.sort((a, b) => (b.weight ?? 0) - (a.weight ?? 0));
+      const rest = items.filter((it) => !it.featured);
+      return [...featuredItems, ...shuffleArrayInPlace(rest)];
+    }
     let bestIdx = 0;
     let bestWeight = items[0].weight ?? 0;
     for (let i = 1; i < items.length; i++) {
@@ -6447,16 +6481,56 @@ function applySponsorItemOrder(items: SponsorItem[], itemOrder?: string[]): Spon
   return ordered;
 }
 
+type SponsorOrderSlot = "banner" | "sidebar" | "proxy_pool" | "account_proxy";
+const sponsorSlotOrderCache: Partial<Record<SponsorOrderSlot, { key: string; ids: string[] }>> = {};
+
+function getOrderedSponsorsForSlot(
+  slot: SponsorOrderSlot,
+  items: SponsorItem[],
+  forceReshuffle = false,
+  avoidFirstId?: string
+): SponsorItem[] {
+  if (items.length <= 1) {
+    delete sponsorSlotOrderCache[slot];
+    return items;
+  }
+  const order = (welfareState.sponsors?.carouselOrder ?? "weight").trim().toLowerCase();
+  if (order !== "random" && order !== "pinned_random") {
+    delete sponsorSlotOrderCache[slot];
+    return items;
+  }
+  const setKey = `${order}|${items
+    .map((it) => `${it.id}:${it.featured ? 1 : 0}:${it.weight ?? 0}`)
+    .sort()
+    .join(",")}`;
+  const cached = sponsorSlotOrderCache[slot];
+  if (!forceReshuffle && cached && cached.key === setKey) {
+    return applySponsorItemOrder(items, cached.ids);
+  }
+  const shuffled = shuffleSponsorsForDisplay(items);
+  if (order === "random" && avoidFirstId && shuffled.length > 1 && shuffled[0]?.id === avoidFirstId) {
+    const swapIdx = 1 + Math.floor(Math.random() * (shuffled.length - 1));
+    [shuffled[0], shuffled[swapIdx]] = [shuffled[swapIdx], shuffled[0]];
+  }
+  sponsorSlotOrderCache[slot] = {
+    key: setKey,
+    ids: shuffled.map((it) => it.id),
+  };
+  return shuffled;
+}
+
 function getActiveProxyPoolSponsors(): SponsorItem[] {
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
-  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "proxy_pool"));
+  const filtered = sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "proxy_pool"));
+  return getOrderedSponsorsForSlot("proxy_pool", filtered);
 }
 
 function getActiveAccountProxySponsors(): SponsorItem[] {
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
-  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "account_proxy"));
+  const filtered = sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "account_proxy"));
+  return getOrderedSponsorsForSlot("account_proxy", filtered);
 }
 
 function getActiveBannerSponsors(): SponsorItem[] {
@@ -6613,18 +6687,18 @@ function isSponsorSlotSuppressed(slot: SponsorDismissSlot, items: SponsorItem[])
 
 function getVisibleBannerSponsors(): SponsorItem[] {
   const items = getActiveBannerSponsors();
-  return isSponsorSlotSuppressed("banner", items) ? [] : items;
+  return isSponsorSlotSuppressed("banner", items) ? [] : getOrderedSponsorsForSlot("banner", items);
 }
 
 function getVisibleSidebarSponsors(): SponsorItem[] {
   const items = getActiveSidebarSponsors();
-  return isSponsorSlotSuppressed("sidebar", items) ? [] : items;
+  return isSponsorSlotSuppressed("sidebar", items) ? [] : getOrderedSponsorsForSlot("sidebar", items);
 }
 
 function getVisibleBannerSponsorsForMode(mode: "desktop" | "mobile"): SponsorItem[] {
   const direct = getActiveBannerSponsors();
   const candidates = direct.length > 0 ? direct : mode === "mobile" ? getActiveSidebarSponsors() : [];
-  return isSponsorSlotSuppressed("banner", candidates) ? [] : candidates;
+  return isSponsorSlotSuppressed("banner", candidates) ? [] : getOrderedSponsorsForSlot("banner", candidates);
 }
 
 function currentBannerMode(): "desktop" | "mobile" {
@@ -6666,7 +6740,12 @@ function syncSponsorBannerRotation(itemCount: number, forceRestart = false): voi
       syncSponsorBannerRotation(latest.length, true);
       return;
     }
-    sponsorBannerIndex = (sponsorBannerIndex + 1) % latest.length;
+    const prevIdx = sponsorBannerIndex % latest.length;
+    const nextIdx = (prevIdx + 1) % latest.length;
+    if (nextIdx === 0) {
+      getOrderedSponsorsForSlot("banner", latest, true, latest[prevIdx]?.id);
+    }
+    sponsorBannerIndex = nextIdx;
     patchSponsorBannerStripInPlace();
   }, delayMs);
 }
@@ -6708,7 +6787,12 @@ function syncSponsorSidebarRotation(itemCount: number, forceRestart = false): vo
       syncSponsorSidebarRotation(latest.length, true);
       return;
     }
-    sponsorSidebarIndex = (sponsorSidebarIndex + 1) % latest.length;
+    const prevIdx = sponsorSidebarIndex % latest.length;
+    const nextIdx = (prevIdx + 1) % latest.length;
+    if (nextIdx === 0) {
+      getOrderedSponsorsForSlot("sidebar", latest, true, latest[prevIdx]?.id);
+    }
+    sponsorSidebarIndex = nextIdx;
     patchSidebarSponsorZoneInPlace();
   }, delayMs);
 }
@@ -14252,9 +14336,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.cloudConfigImportBusy ||
         modal.resetE2eeBusy ||
         modal.fileExportBusy ||
-        modal.fileImportBusy
+        modal.fileImportBusy ||
+        syncForceBusy ||
+        (syncLiveProgress && !syncLiveProgress.done)
     );
-    const activeSyncStatusText = modal.selfHostedPullEventsBusy
+    const activeSyncStatusText = syncLiveProgress && !syncLiveProgress.done
+      ? `${tBackend(syncLiveProgress.message)} (${syncLiveProgress.percent}%)`
+      : syncForceBusy
+        ? t("正在执行所选账号强制同步…")
+        : modal.selfHostedPullEventsBusy
       ? t("正在与云端同步实时数据…")
       : modal.webdavPushBusy
         ? t("正在端到端加密并上传快照…")
@@ -14293,7 +14383,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="sync-live-sub">${tHtml("本地 AES-256-GCM 端到端加密处理中，请稍候…")}</div>
             </div>
           </div>
-          <div class="sync-progress-track" aria-hidden="true"><div class="sync-progress-bar"></div></div>
+          <div class="sync-progress-track" aria-hidden="true"><div class="sync-progress-bar"${syncLiveProgress && !syncLiveProgress.done ? ` style="width:${Math.max(4, Math.min(100, syncLiveProgress.percent))}%;animation:none;left:0"` : ""}></div></div>
         </div>
       `
       : !modal.error && modal.syncDoneMsg
@@ -14316,29 +14406,100 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const exportRes = modal.fileExportResult;
     const summary = modal.importSummary;
     const selectedKeySet = new Set(modal.selectedAccountKeys.map((k) => k.toLowerCase()));
-    const totalSyncAccounts = state.accounts.length;
-    const selectedSyncAccounts = state.accounts.filter((a) =>
-      selectedKeySet.has(`${a.providerId}:${a.uuid}`.toLowerCase())
+    const peerByAccountKey = new Map<string, Array<{ deviceName: string; authState: string; cookieCount: number; alias: string; providerId: string; uuid: string }>>();
+    for (const rep of peerAccountReports) {
+      for (const item of rep.accounts) {
+        const k = `${item.providerId}:${item.uuid}`.toLowerCase();
+        const arr = peerByAccountKey.get(k) ?? [];
+        arr.push({
+          deviceName: rep.deviceName || rep.platform || rep.deviceId.slice(0, 6),
+          authState: item.authState,
+          cookieCount: item.cookieCount,
+          alias: item.alias,
+          providerId: item.providerId,
+          uuid: item.uuid,
+        });
+        peerByAccountKey.set(k, arr);
+      }
+    }
+    const localKeySet = new Set(state.accounts.map((a) => `${a.providerId}:${a.uuid}`.toLowerCase()));
+    const remoteOnlyEntries: Array<{ key: string; providerId: string; uuid: string; alias: string }> = [];
+    for (const [lk, peers] of peerByAccountKey.entries()) {
+      if (!localKeySet.has(lk) && peers.length > 0) {
+        remoteOnlyEntries.push({
+          key: `${peers[0].providerId}:${peers[0].uuid}`,
+          providerId: peers[0].providerId,
+          uuid: peers[0].uuid,
+          alias: peers[0].alias,
+        });
+      }
+    }
+    const allSyncPickAccounts = [
+      ...state.accounts.map((acc) => ({
+        key: `${acc.providerId}:${acc.uuid}`,
+        providerId: acc.providerId,
+        uuid: acc.uuid,
+        alias: acc.alias,
+        authState: acc.authState,
+        remoteOnly: false,
+      })),
+      ...remoteOnlyEntries.map((r) => ({
+        key: r.key,
+        providerId: r.providerId,
+        uuid: r.uuid,
+        alias: r.alias,
+        authState: "unknown",
+        remoteOnly: true,
+      })),
+    ];
+    const totalSyncAccounts = allSyncPickAccounts.length;
+    const selectedSyncAccounts = allSyncPickAccounts.filter((a) =>
+      selectedKeySet.has(a.key.toLowerCase())
     ).length;
+    const canForceSync =
+      state.settings.webdav?.provider === "self_hosted" &&
+      Boolean(state.settings.webdav?.url?.trim()) &&
+      Boolean(state.settings.webdav?.authToken?.trim());
     const syncAccountPickerHtml =
-      totalSyncAccounts > 0
+      totalSyncAccounts > 0 || canForceSync
         ? `
           <div class="sync-account-picker">
             <div class="sync-account-picker-head">
-              <span id="sync-account-picker-count">${tHtml("同步 / 导出账号：{0}", selectedSyncAccounts === totalSyncAccounts ? t("全部 {0} 个", totalSyncAccounts) : t("已选 {0} / {1} 个", selectedSyncAccounts, totalSyncAccounts))}</span>
-              <button id="sync-account-picker-toggle" class="mini-btn" type="button" ${busyAny ? "disabled" : ""}>${modal.accountPickerExpanded ? t("收起") : t("选择账号")}</button>
+              <span id="sync-account-picker-count">${tHtml("同步 / 导出账号：{0}", selectedSyncAccounts === totalSyncAccounts && totalSyncAccounts > 0 ? t("全部 {0} 个", totalSyncAccounts) : t("已选 {0} / {1} 个", selectedSyncAccounts, totalSyncAccounts))}</span>
+              <div style="display:flex;gap:6px;align-items:center">
+                ${canForceSync ? `<button id="sync-peer-status-btn" class="mini-btn" type="button" ${busyAny || peerAccountStatusBusy ? "disabled" : ""}>${peerAccountStatusBusy ? t("探测中…") : t("查看各端状态")}</button>` : ""}
+                <button id="sync-account-picker-toggle" class="mini-btn" type="button" ${busyAny ? "disabled" : ""}>${modal.accountPickerExpanded ? t("收起") : t("选择账号")}</button>
+              </div>
             </div>
             ${
               modal.accountPickerExpanded
                 ? `
-              <div class="sync-account-picker-actions">
+              <div class="sync-account-picker-actions" style="flex-wrap:wrap;gap:6px">
                 <button id="sync-account-select-all" class="mini-btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("全选")}</button>
                 <button id="sync-account-select-none" class="mini-btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("清空")}</button>
+                ${
+                  canForceSync
+                    ? `
+                      <select id="sync-force-target-select" class="mini-select" style="max-width:168px" ${busyAny ? "disabled" : ""}>
+                        <option value="" ${syncForceTargetDevice === "" ? "selected" : ""}>${tHtml("自动选择在线设备")}</option>
+                        ${peerAccountReports
+                          .map(
+                            (r) =>
+                              `<option value="${escapeHtml(r.deviceId)}" ${syncForceTargetDevice === r.deviceId ? "selected" : ""}>${escapeHtml(r.deviceName || r.platform)}</option>`
+                          )
+                          .join("")}
+                        <option value="cloud_snapshot" ${syncForceTargetDevice === "cloud_snapshot" ? "selected" : ""}>${tHtml("仅从云端快照强拉")}</option>
+                      </select>
+                      <button id="sync-force-pull-btn" class="mini-btn primary" type="button" ${busyAny || selectedSyncAccounts === 0 ? "disabled" : ""}>${tHtml("强制拉取登录态")}</button>
+                      <button id="sync-force-push-btn" class="mini-btn" type="button" ${busyAny || selectedSyncAccounts === 0 ? "disabled" : ""}>${tHtml("强制推送登录态")}</button>
+                    `
+                    : ""
+                }
               </div>
               <div class="sync-account-picker-list">
-                ${state.accounts
+                ${allSyncPickAccounts
                   .map((acc) => {
-                    const key = `${acc.providerId}:${acc.uuid}`;
+                    const key = acc.key;
                     const checked = selectedKeySet.has(key.toLowerCase());
                     const provInfo = state.providers.find((p) => p.id === acc.providerId);
                     const providerLabel = provInfo
@@ -14357,17 +14518,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                                   ? "Gemini"
                                   : acc.providerId;
                     const isCustom = isCustomProviderId(acc.providerId);
-                    const authLabel = isCustom
-                      ? t("免校验")
-                      : acc.authState === "authenticated"
-                        ? t("已登录")
-                        : t("未登录");
+                    const authLabel = acc.remoteOnly
+                      ? t("仅远端")
+                      : isCustom
+                        ? t("免校验")
+                        : acc.authState === "authenticated"
+                          ? t("已登录")
+                          : t("未登录");
+                    const peerChips = (peerByAccountKey.get(key.toLowerCase()) ?? [])
+                      .map((p) => {
+                        const stTxt = p.authState === "authenticated" ? t("已登录") : p.authState === "logged_out" ? t("失效") : t("未知");
+                        const cls = p.authState === "authenticated" ? "ok" : p.authState === "logged_out" ? "err" : "";
+                        return `<span class="sync-peer-chip ${cls}">${escapeHtml(p.deviceName)} · ${stTxt}</span>`;
+                      })
+                      .join("");
                     return `
-                      <label class="sync-account-pick-item">
+                      <label class="sync-account-pick-item" style="flex-wrap:wrap">
                         <input class="sync-account-pick-cb" type="checkbox" data-account-key="${escapeHtml(key)}" ${checked ? "checked" : ""} ${busyAny ? "disabled" : ""} />
                         <span class="sync-account-pick-tag">${escapeHtml(providerLabel)}</span>
                         <span class="sync-account-pick-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
-                        <span class="sync-account-pick-auth ${isCustom || acc.authState === "authenticated" ? "ok" : ""}">${authLabel}</span>
+                        <span class="sync-account-pick-auth ${!acc.remoteOnly && (isCustom || acc.authState === "authenticated") ? "ok" : ""}">${authLabel}</span>
+                        ${peerChips ? `<span class="sync-peer-chips">${peerChips}</span>` : ""}
                       </label>
                     `;
                   })
@@ -15748,6 +15919,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${!modal.cuPerms?.screenRecording ? `<button id="cu-open-screen-perm-btn" class="mini-btn" type="button">${tHtml("授权录屏")}</button>` : ""}
             ${!modal.cuPerms?.accessibility ? `<button id="cu-open-ax-perm-btn" class="mini-btn" type="button">${tHtml("授权辅助功能")}</button>` : ""}
           </div>
+          ${modal.cuPerms && (!modal.cuPerms.screenRecording || !modal.cuPerms.accessibility) ? `<div class="modal-hint" style="margin-top:4px;">${tHtml("若刚升级版本且系统里已勾选但仍未生效，请在「隐私与安全性」中先点「-」移除旧的叠号条目再重新「+」添加。")}</div>` : ""}
         `
         : "";
 
@@ -16648,8 +16820,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             `}
           </div>
           `}
-          ${pluginsBridge && !creating && currentAcc ? pluginsBridge.renderPluginFingerprintSection(targetProvider, saving) : ""}
-          ${pluginsBridge ? pluginsBridge.renderPluginAccountSettingsSection({ targetProvider, saving, loading: Boolean(modal.pluginSettingsLoading), values: modal.pluginSettingsDraft ?? {}, secretConfigured: modal.pluginSecretConfigured ?? [], clearSecrets: modal.pluginClearSecrets ?? [], dynamicOptions: modal.pluginDynamicOptions }) : ""}
+          ${pluginsBridge && !creating && currentAcc && !isMobilePlatform(state.platform) ? pluginsBridge.renderPluginFingerprintSection(targetProvider, saving) : ""}
+          ${pluginsBridge ? pluginsBridge.renderPluginAccountSettingsSection({ targetProvider, saving, loading: Boolean(modal.pluginSettingsLoading), values: modal.pluginSettingsDraft ?? {}, secretConfigured: modal.pluginSecretConfigured ?? [], clearSecrets: modal.pluginClearSecrets ?? [], dynamicOptions: modal.pluginDynamicOptions, isMobile: isMobilePlatform(state.platform) }) : ""}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
           <div class="modal-footer">
             ${!creating && currentAcc ? `<div class="modal-footer-left"><button id="modal-clear-data-btn" class="btn danger-outline" type="button" ${saving ? "disabled" : ""}>${modal.confirmClear ? t("确认清空？") : t("清空登录缓存")}</button><button class="btn danger-outline" data-provider-id="${escapeHtml(currentAcc.providerId)}" data-remove-uuid="${escapeHtml(currentAcc.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("移除账号")}</button></div>` : ""}
@@ -20322,7 +20494,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         <button id="mobile-chat-sort-toggle-btn" class="ghost-icon-btn mobile-sort-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-toggle="1" type="button" title="${desktopChatSortMode === "recent" ? tHtml("当前：新消息置前（点击切回固定顺序）") : tHtml("当前：固定顺序，可拖动排序（点击切为新消息置前）")}" aria-label="${tHtml("消息列表排序")}">${ICON_SORT}<span>${desktopChatSortMode === "recent" ? tHtml("最近") : tHtml("固定")}</span></button>
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>
-      ${renderMobileQuickMenu(state)}
     </div>
     <div class="mobile-search-bar wx-mob-search-bar">
       <span class="mobile-search-icon">${ICON_SEARCH}</span>
@@ -20596,7 +20767,6 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       <div class="mobile-im-header-actions">
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>
-      ${renderMobileQuickMenu(state)}
     </div>
     <div class="mobile-search-bar wx-mob-search-bar">
       <span class="mobile-search-icon">${ICON_SEARCH}</span>
@@ -22389,20 +22559,19 @@ function renderNativeDirectStageCard(
   }
 
   if ((isPluginProto || isPluginWebFp) && pluginsBridge) {
+    const shortName = localizeProviderShortName(provider);
     return `
-      <div class="stage-card cue-stage-card">
-        <div class="cue-stage-head">
-          ${avatarHtml}
-          <div class="cue-stage-title-wrap">
-            <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
-            <div class="cue-stage-badges">
-              <span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(provider))}</span>
-              ${authBadge}
-            </div>
-          </div>
+      <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-plugin-provider="${escapeHtml(acc.providerId)}" data-plugin-uuid="${escapeHtml(acc.uuid)}">
+        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">${escapeHtml(shortName)}</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button></div>` : ""}
+        ${avatarHtml}
+        <div class="cue-stage-heading">
+          <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+          <span class="wx-brand-tag">${escapeHtml(shortName)}</span>
+          ${authBadge}
         </div>
         ${pluginsBridge.renderPluginUnauthBody(provider, acc, !isMobilePlatform(state.platform))}
-        ${cueStageError ? `<div class="update-error-box">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
+        ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
+        <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
       </div>
     `;
   }
@@ -25010,6 +25179,9 @@ function render(): void {
         }
       : null;
 
+  if (modal.kind !== "none") {
+    hideQuotaHoverPopover();
+  }
   const provider = currentProvider(snapshot);
   const isMobile = isMobilePlatform(snapshot.platform);
   const isGroupsView = viewMode === "groups";
@@ -25047,6 +25219,7 @@ function render(): void {
             <div class="lg-blob lg-blob-3"></div>
           </div>
           ${renderGroupRightStage(snapshot)}
+          ${renderMobileQuickMenu(snapshot)}
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
@@ -25081,6 +25254,7 @@ function render(): void {
               <span class="mobile-nav-label">${tHtml("我")}</span>
             </button>
           </nav>
+          ${renderMobileQuickMenu(snapshot)}
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
@@ -31117,6 +31291,65 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.error = undefined;
     render();
   });
+
+  document.querySelector("#sync-peer-status-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "sync" || peerAccountStatusBusy) return;
+    peerAccountStatusBusy = true;
+    modal.accountPickerExpanded = true;
+    modal.error = undefined;
+    render();
+    void invoke<PeerDeviceAccountReport[]>("request_peer_account_statuses")
+      .then((list) => {
+        peerAccountReports = list;
+        if (modal.kind === "sync") {
+          modal.syncDoneMsg = list.length > 0
+            ? t("已获取 {0} 台在线设备账号状态", list.length)
+            : t("暂未收到其他在线设备回复，仍可从云端快照强拉");
+        }
+      })
+      .catch((err) => {
+        if (modal.kind === "sync") modal.error = String(err);
+      })
+      .finally(() => {
+        peerAccountStatusBusy = false;
+        if (modal.kind === "sync") render();
+      });
+  });
+
+  document.querySelector<HTMLSelectElement>("#sync-force-target-select")?.addEventListener("change", (ev) => {
+    syncForceTargetDevice = (ev.currentTarget as HTMLSelectElement).value || "";
+  });
+
+  const runForceSyncSelected = (direction: "pull" | "push") => {
+    if (modal.kind !== "sync" || syncForceBusy) return;
+    const keys = modal.selectedAccountKeys.filter((k) => k.trim().length > 0);
+    if (keys.length === 0) {
+      modal.error = t("请先勾选至少一个账号");
+      render();
+      return;
+    }
+    syncForceBusy = true;
+    modal.error = undefined;
+    modal.syncDoneMsg = undefined;
+    render();
+    void invoke<string>("force_sync_selected_accounts", {
+      accountKeys: keys,
+      direction,
+      targetDeviceId: syncForceTargetDevice || null,
+    })
+      .then((msg) => {
+        if (modal.kind === "sync") modal.syncDoneMsg = msg;
+      })
+      .catch((err) => {
+        if (modal.kind === "sync") modal.error = String(err);
+      })
+      .finally(() => {
+        syncForceBusy = false;
+        if (modal.kind === "sync") render();
+      });
+  };
+  document.querySelector("#sync-force-pull-btn")?.addEventListener("click", () => runForceSyncSelected("pull"));
+  document.querySelector("#sync-force-push-btn")?.addEventListener("click", () => runForceSyncSelected("push"));
 
   document.querySelectorAll<HTMLInputElement>(".sync-account-pick-cb").forEach((cb) => {
     cb.addEventListener("change", (ev) => {
@@ -42578,6 +42811,29 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  void listen<SyncProgressEvent>("sync-progress", (ev) => {
+    const p = ev.payload;
+    syncLiveProgress = p.done ? null : p;
+    if (modal.kind === "sync") {
+      render();
+    }
+  });
+  void listen<PeerDeviceAccountReport[]>("sync-peer-accounts-updated", (ev) => {
+    peerAccountReports = Array.isArray(ev.payload) ? ev.payload : [];
+    if (modal.kind === "sync") {
+      render();
+    }
+  });
+  void listen<{ source?: string; applied?: number }>("sync-force-result", (ev) => {
+    if (modal.kind === "sync" && ev.payload?.applied != null) {
+      modal.syncDoneMsg = t(
+        "已从「{0}」强拉覆盖 {1} 个账号登录态",
+        ev.payload.source || t("远端"),
+        ev.payload.applied
+      );
+      render();
+    }
+  });
   void listen<string>("welfare-refresh", () => {
     void refreshWelfareData(true, true);
   });

@@ -6156,9 +6156,6 @@ impl SessionManager {
     }
 
     if store_changed {
-      if target.auth_state != AuthState::LoggedOut {
-        target.auth_updated_at_ms = now_ms();
-      }
       target.auth_state = AuthState::LoggedOut;
       if revert_placeholder {
         target.alias = "待登录账号".to_string();

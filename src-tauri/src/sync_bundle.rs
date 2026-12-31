@@ -32,7 +32,7 @@ pub const SYNC_BUNDLE_VERSION: u32 = 1;
 pub const SYNC_BUNDLE_GZIP_VERSION: u32 = 2;
 pub const PBKDF2_ITERATIONS: u32 = 120_000;
 pub const MAX_SYNC_BODY_BYTES: usize = 128 * 1024 * 1024;
-const SYNC_BUNDLE_GZIP_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+const SYNC_BUNDLE_GZIP_THRESHOLD_BYTES: usize = 8 * 1024;
 const MAX_SYNC_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
@@ -277,6 +277,19 @@ pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
     return Err("同步口令长度不能超过 256 字节".to_string());
   }
   Ok(trimmed.to_string())
+}
+
+pub fn compute_sync_bundle_content_hash(payload: &SyncBundlePayload) -> String {
+  let mut normalized = payload.clone();
+  normalized.exported_at_ms = 0;
+  let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+  let digest = Sha256::digest(&bytes);
+  let mut out = String::with_capacity(64);
+  for b in digest {
+    use std::fmt::Write as _;
+    let _ = write!(&mut out, "{b:02x}");
+  }
+  out
 }
 
 pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Result<String, String> {

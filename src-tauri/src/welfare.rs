@@ -422,7 +422,7 @@ pub struct LotteryJoinResult {
   pub entry_count: i64,
 }
 
-const SPONSORS_SOFT_TTL: Duration = Duration::from_secs(60);
+const SPONSORS_AND_LOTTERY_TTL: Duration = Duration::from_secs(5 * 60);
 const SPONSORS_OFFLINE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 struct SponsorsCacheEntry {
@@ -810,6 +810,8 @@ fn sanitize_sponsors(val: &Value, version: i64, updated_at_ms: i64) -> SponsorsP
     .as_deref()
   {
     Some("manual") => "manual".to_string(),
+    Some("random") => "random".to_string(),
+    Some("pinned_random") => "pinned_random".to_string(),
     _ => "weight".to_string(),
   };
   let carousel_interval_sec = val
@@ -910,7 +912,7 @@ pub async fn fetch_sponsors(
     let guard = cache_lock.lock().await;
     if let Some(ref entry) = *guard {
       if entry.cache_key == cache_key {
-        if !force && !entry.has_missing_images && entry.fetched_at.elapsed() < SPONSORS_SOFT_TTL {
+        if !force && !entry.has_missing_images && entry.fetched_at.elapsed() < SPONSORS_AND_LOTTERY_TTL {
           return filter_active_sponsors(entry.payload.clone());
         }
         (
@@ -932,7 +934,7 @@ pub async fn fetch_sponsors(
   let url = format!("{base_url}/v1/sponsors/latest");
   let mut req = client
     .get(&url)
-    .timeout(Duration::from_secs(6))
+    .timeout(Duration::from_secs(12))
     .header("Accept-Language", accept_language_header());
   if let Some(tok) = clean_token {
     req = req.bearer_auth(tok);
@@ -1013,27 +1015,72 @@ pub async fn fetch_sponsors(
   let mut has_missing_images = false;
   let mut inlined_cache: std::collections::HashMap<String, String> =
     std::collections::HashMap::new();
-  for item in &mut payload.items {
-    let slots: [(&mut String, usize); 9] = [
-      (&mut item.logo_url, 512 * 1024),
-      (&mut item.logo_dark_url, 512 * 1024),
-      (&mut item.banner_url, 1024 * 1024),
-      (&mut item.poster_url, 1024 * 1024),
-      (&mut item.sidebar_image_url, 1024 * 1024),
-      (&mut item.mobile_banner_url, 1024 * 1024),
-      (&mut item.mobile_banner_en_url, 1024 * 1024),
-      (&mut item.desktop_banner_url, 1024 * 1024),
-      (&mut item.desktop_banner_en_url, 1024 * 1024),
+  let is_en = accept_language_header().to_ascii_lowercase().starts_with("en");
+  let is_immutable_url = |u: &str| -> bool {
+    if u.contains("/blobs/") {
+      return true;
+    }
+    u.split(|c: char| !c.is_ascii_hexdigit())
+      .any(|seg| seg.len() >= 32)
+  };
+  let mut to_fetch: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+  for item in &payload.items {
+    let mut candidates: Vec<(&str, usize)> = vec![
+      (&item.logo_url, 512 * 1024),
+      (&item.logo_dark_url, 512 * 1024),
+      (&item.banner_url, 1024 * 1024),
+      (&item.poster_url, 1024 * 1024),
     ];
-    for (field, max_bytes) in slots {
-      if field.is_empty() || is_safe_data_image_url(field) {
+    #[cfg(desktop)]
+    {
+      candidates.push((&item.sidebar_image_url, 1024 * 1024));
+      if is_en && !item.desktop_banner_en_url.is_empty() {
+        candidates.push((&item.desktop_banner_en_url, 1024 * 1024));
+      } else {
+        candidates.push((&item.desktop_banner_url, 1024 * 1024));
+      }
+    }
+    #[cfg(not(desktop))]
+    {
+      if is_en && !item.mobile_banner_en_url.is_empty() {
+        candidates.push((&item.mobile_banner_en_url, 1024 * 1024));
+      } else {
+        candidates.push((&item.mobile_banner_url, 1024 * 1024));
+      }
+    }
+    for (url_str, max_bytes) in candidates {
+      if url_str.is_empty() || is_safe_data_image_url(url_str) {
         continue;
       }
-      if let Some(cached) = inlined_cache.get(field.as_str()) {
-        *field = cached.clone();
-      } else {
-        let orig = field.clone();
+      if (!force || is_immutable_url(url_str))
+        && prev_images.get(url_str).is_some_and(|v| !v.is_empty())
+      {
+        if let Some(cached) = prev_images.get(url_str) {
+          inlined_cache.insert(url_str.to_string(), cached.clone());
+        }
+        continue;
+      }
+      if !inlined_cache.contains_key(url_str) {
+        to_fetch
+          .entry(url_str.to_string())
+          .and_modify(|cur| *cur = (*cur).max(max_bytes))
+          .or_insert(max_bytes);
+      }
+    }
+  }
+  if !to_fetch.is_empty() {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+    let mut set = tokio::task::JoinSet::new();
+    for (orig, max_bytes) in to_fetch {
+      let sem_c = std::sync::Arc::clone(&sem);
+      set.spawn(async move {
+        let _permit = sem_c.acquire_owned().await.ok()?;
         let res = inline_sponsor_image_if_remote(&orig, max_bytes).await;
+        Some((orig, res))
+      });
+    }
+    while let Some(joined) = set.join_next().await {
+      if let Ok(Some((orig, res))) = joined {
         let resolved = if res.is_empty() {
           has_missing_images = true;
           prev_images
@@ -1044,8 +1091,32 @@ pub async fn fetch_sponsors(
         } else {
           res
         };
-        inlined_cache.insert(orig, resolved.clone());
-        *field = resolved;
+        inlined_cache.insert(orig, resolved);
+      }
+    }
+  }
+  for item in &mut payload.items {
+    let slots: [&mut String; 9] = [
+      &mut item.logo_url,
+      &mut item.logo_dark_url,
+      &mut item.banner_url,
+      &mut item.poster_url,
+      &mut item.sidebar_image_url,
+      &mut item.mobile_banner_url,
+      &mut item.mobile_banner_en_url,
+      &mut item.desktop_banner_url,
+      &mut item.desktop_banner_en_url,
+    ];
+    for field in slots {
+      if field.is_empty() || is_safe_data_image_url(field) {
+        continue;
+      }
+      if let Some(cached) = inlined_cache.get(field.as_str()) {
+        *field = cached.clone();
+      } else if let Some(prev) = prev_images.get(field.as_str()).filter(|v| !v.is_empty()) {
+        *field = prev.clone();
+      } else {
+        field.clear();
       }
     }
   }
@@ -1235,7 +1306,7 @@ pub async fn fetch_current_lottery(
   if !force {
     let guard = cache_lock.lock().await;
     if let Some(ref entry) = *guard {
-      if entry.cache_key == cache_key && entry.fetched_at.elapsed() < Duration::from_secs(60) {
+      if entry.cache_key == cache_key && entry.fetched_at.elapsed() < SPONSORS_AND_LOTTERY_TTL {
         return entry.payload.clone();
       }
     }
@@ -1247,7 +1318,7 @@ pub async fn fetch_current_lottery(
   let url = format!("{base_url}/v1/lottery/current");
   let mut req = client
     .get(&url)
-    .timeout(Duration::from_secs(6))
+    .timeout(Duration::from_secs(12))
     .header("Accept-Language", accept_language_header());
   if let Some(tok) = clean_token {
     req = req.bearer_auth(tok);

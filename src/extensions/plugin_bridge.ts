@@ -88,6 +88,7 @@ export interface AgentPluginsBridge {
     secretConfigured: string[];
     clearSecrets: string[];
     dynamicOptions?: Record<string, PluginSettingOption[]>;
+    isMobile?: boolean;
   }): string;
 
   // Native direct stage / credential UI

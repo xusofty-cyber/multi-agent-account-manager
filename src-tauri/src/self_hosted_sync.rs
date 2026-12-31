@@ -1,7 +1,7 @@
 use crate::providers::ProviderId;
 use crate::session_manager::SessionManager;
 use crate::storage::{
-  CloudSyncProvider, GroupChatMessage, GroupChatRecord, NoteRecord, WebDavConfig,
+  AccountRecord, CloudSyncProvider, GroupChatMessage, GroupChatRecord, NoteRecord, WebDavConfig,
 };
 use crate::sync_bundle::{
   cloud_http_request, normalize_http_sync_url, CloudSyncTestResult, MAX_SYNC_BODY_BYTES,
@@ -85,6 +85,29 @@ pub struct SelfHostedEventEnvelope {
   pub entity_id: String,
   pub ciphertext: String,
   pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerAccountAuthSummary {
+  pub provider_id: String,
+  pub uuid: String,
+  pub alias: String,
+  pub auth_state: String,
+  pub auth_updated_at_ms: u64,
+  pub cookie_count: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cookie_expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForcedAccountCookieItem {
+  pub account: AccountRecord,
+  #[serde(default)]
+  pub cookies: Vec<crate::platform::ImportedCookieSpec>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dot_oauth: Option<crate::protocol_dot::DotOAuthCredentials>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +234,51 @@ pub enum SyncEventPayload {
     #[serde(rename = "outboundFileSizeBytes")]
     outbound_file_size_bytes: Option<u64>,
   },
+  AccountAuthStatusRequest {
+    #[serde(rename = "requestId")]
+    request_id: String,
+    #[serde(rename = "requesterDeviceId")]
+    requester_device_id: String,
+    #[serde(rename = "requestedAtMs")]
+    requested_at_ms: u64,
+  },
+  AccountAuthStatusReport {
+    #[serde(rename = "requestId")]
+    request_id: String,
+    #[serde(rename = "deviceId")]
+    device_id: String,
+    #[serde(rename = "deviceName")]
+    device_name: String,
+    platform: String,
+    #[serde(rename = "reportedAtMs")]
+    reported_at_ms: u64,
+    #[serde(default)]
+    accounts: Vec<PeerAccountAuthSummary>,
+  },
+  AccountCookiePullRequest {
+    #[serde(rename = "requestId")]
+    request_id: String,
+    #[serde(rename = "requesterDeviceId")]
+    requester_device_id: String,
+    #[serde(default, rename = "targetDeviceId")]
+    target_device_id: Option<String>,
+    #[serde(default, rename = "accountKeys")]
+    account_keys: Vec<String>,
+  },
+  AccountCookiePush {
+    #[serde(rename = "requestId")]
+    request_id: String,
+    #[serde(rename = "sourceDeviceId")]
+    source_device_id: String,
+    #[serde(rename = "sourceDeviceName")]
+    source_device_name: String,
+    #[serde(default, rename = "targetDeviceId")]
+    target_device_id: Option<String>,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    accounts: Vec<ForcedAccountCookieItem>,
+  },
 }
 
 impl SyncEventPayload {
@@ -228,6 +296,10 @@ impl SyncEventPayload {
       Self::RemoteTaskCancel { .. } => "remote_task_cancel",
       Self::RemoteToolCall { .. } => "remote_tool_call",
       Self::RemoteToolResult { .. } => "remote_tool_result",
+      Self::AccountAuthStatusRequest { .. } => "account_auth_status_request",
+      Self::AccountAuthStatusReport { .. } => "account_auth_status_report",
+      Self::AccountCookiePullRequest { .. } => "account_cookie_pull_request",
+      Self::AccountCookiePush { .. } => "account_cookie_push",
     }
   }
 }
@@ -1639,7 +1711,7 @@ impl SelfHostedRealtimeRuntime {
     tauri::async_runtime::spawn(async move {
       let mut backoff_secs = 2u64;
       let mut last_emitted: Option<(bool, bool, Option<String>)> = None;
-      let last_pulled_snap_rev = Arc::new(AtomicU64::new(0));
+      let last_pulled_snap_rev = Arc::new(AtomicU64::new(cfg.last_remote_revision));
       let pulling_snap_rev = Arc::new(AtomicU64::new(0));
       let emit_if_changed = |rt: &SelfHostedRealtimeRuntime,
                              mgr: &Arc<SessionManager>,

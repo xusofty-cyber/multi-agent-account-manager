@@ -1,5 +1,35 @@
 use super::*;
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncProgressEvent {
+  op: &'static str,
+  stage: &'static str,
+  message: String,
+  percent: u8,
+  done: bool,
+}
+
+fn emit_sync_progress(
+  app: &AppHandle,
+  op: &'static str,
+  stage: &'static str,
+  message: impl Into<String>,
+  percent: u8,
+  done: bool,
+) {
+  let _ = app.emit(
+    "sync-progress",
+    SyncProgressEvent {
+      op,
+      stage,
+      message: message.into(),
+      percent: percent.min(100),
+      done,
+    },
+  );
+}
+
 fn should_accept_incoming_sync_cookie(
   existing_state: AuthState,
   existing_ts: u64,
@@ -577,12 +607,7 @@ impl SessionManager {
       .as_ref()
       .map(|c| c.installed_plugins.clone())
       .unwrap_or_default();
-    let plugin_reconcile = if !synced_plugin_refs.is_empty() {
-      let app_data_dir = self.app_data_dir().await;
-      crate::extensions::reconcile_synced_plugins(&app_data_dir, &synced_plugin_refs).await
-    } else {
-      crate::extensions::SyncPluginReconcileSummary::default()
-    };
+    emit_sync_progress(app, "pull", "merge", "正在合并账号与会话数据…", 35, false);
     let mut added_accounts = 0usize;
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
@@ -1802,8 +1827,28 @@ impl SessionManager {
     let mut refreshed_keys: Vec<AccountKey> = Vec::new();
 
     let mut cookie_ok_keys: HashSet<AccountKey> = HashSet::new();
+    let total_cookie_writes = pending_cookie_writes.len();
 
-    for (key, spec, profile_dir, raw_specs) in pending_cookie_writes {
+    for (cookie_idx, (key, spec, profile_dir, raw_specs)) in
+      pending_cookie_writes.into_iter().enumerate()
+    {
+      if total_cookie_writes > 0 {
+        let pct = 40u8.saturating_add(
+          (((cookie_idx + 1) * 45) / total_cookie_writes) as u8,
+        );
+        emit_sync_progress(
+          app,
+          "pull",
+          "cookies",
+          format!(
+            "正在写入账号登录态 ({}/{})…",
+            cookie_idx + 1,
+            total_cookie_writes
+          ),
+          pct.min(85),
+          false,
+        );
+      }
       let specs = Self::normalize_synced_cookie_specs(&raw_specs);
       if specs.is_empty() {
         continue;
@@ -2049,12 +2094,6 @@ impl SessionManager {
       if merged_proxy_pools > 0 {
         notice.push_str(&format!("，合并 {} 个代理池", merged_proxy_pools));
       }
-      if !plugin_reconcile.auto_installed.is_empty() {
-        notice.push_str(&format!("，自动同步 {} 个插件", plugin_reconcile.auto_installed.len()));
-      }
-      if !plugin_reconcile.pending_manual.is_empty() {
-        notice.push_str(&format!("，待手动安装插件：{}", plugin_reconcile.pending_manual.join("、")));
-      }
       if let Some(error) = proxy_sync_error {
         notice.push_str(&format!("，代理池启动失败（{error}）"));
       }
@@ -2070,6 +2109,32 @@ impl SessionManager {
     };
 
     self.emit_snapshot(app, &snap);
+    emit_sync_progress(app, "pull", "done", "同步完成", 100, true);
+
+    if !synced_plugin_refs.is_empty() {
+      let mgr_pl = Arc::clone(self);
+      let app_pl = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let app_data_dir = mgr_pl.app_data_dir().await;
+        let rec =
+          crate::extensions::reconcile_synced_plugins(&app_data_dir, &synced_plugin_refs).await;
+        if !rec.auto_installed.is_empty() || !rec.pending_manual.is_empty() {
+          let mut parts = Vec::new();
+          if !rec.auto_installed.is_empty() {
+            parts.push(format!("自动同步 {} 个插件", rec.auto_installed.len()));
+          }
+          if !rec.pending_manual.is_empty() {
+            parts.push(format!("待手动安装插件：{}", rec.pending_manual.join("、")));
+          }
+          let snap = {
+            let mut locked = mgr_pl.inner.lock().await;
+            locked.notice = Some(parts.join("，"));
+            Self::snapshot_from_locked(&locked)
+          };
+          mgr_pl.emit_snapshot(&app_pl, &snap);
+        }
+      });
+    }
 
     #[cfg(desktop)]
     if restored_app_config {
@@ -2524,18 +2589,27 @@ impl SessionManager {
   ) -> Result<crate::sync_bundle::CloudSyncPushResult, String> {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, false)?;
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    if account_keys.is_none() {
+      let now = now_ms();
+      let last_manual = self.last_manual_push_at_ms.load(Ordering::Relaxed);
+      if last_manual > 0 && now.saturating_sub(last_manual) < 15_000 {
+        return Err("刚刚已同步过，请稍后几秒再试".to_string());
+      }
+    }
     let _guard = tokio::time::timeout(
       std::time::Duration::from_secs(3),
       self.webdav_sync_lock.lock(),
     )
     .await
     .map_err(|_| "后台正在执行云同步，请稍后几秒重试".to_string())?;
+    emit_sync_progress(app, "push", "prepare", "正在检查待上传媒体与账号…", 10, false);
     if cfg.provider == CloudSyncProvider::SelfHosted {
       self
         .ensure_self_hosted_media_blobs_uploaded(app, &cfg.url, &cfg.auth_token, &passphrase)
         .await;
     }
     let ver = self.store_mutation_version.load(Ordering::SeqCst);
+    emit_sync_progress(app, "push", "pack", "正在读取账号登录态并打包…", 35, false);
     let (mut payload, mut cookie_account_count) = self
       .build_sync_bundle_payload(
         app,
@@ -2607,8 +2681,40 @@ impl SessionManager {
     }
     let exported_at = payload.exported_at_ms;
     let account_count = payload.accounts.len();
+    let content_hash = crate::sync_bundle::compute_sync_bundle_content_hash(&payload);
+    if account_keys.is_none() {
+      let same_hash = self
+        .last_pushed_bundle_hash
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(content_hash.as_str());
+      if same_hash {
+        self.last_manual_push_at_ms.store(now_ms(), Ordering::Relaxed);
+        emit_sync_progress(app, "push", "done", "云端已是最新，无需重复上传", 100, true);
+        let _ = self
+          .persist_cloud_sync_config(
+            app,
+            &cfg,
+            None,
+            Some(&passphrase),
+            None,
+            Some("云端已是最新，无需重复上传"),
+          )
+          .await;
+        return Ok(crate::sync_bundle::CloudSyncPushResult {
+          remote_url: format!("{}/v1/snapshot", cfg.url.trim_end_matches('/')),
+          resolved_gist_id: None,
+          account_count,
+          cookie_account_count,
+          size_bytes: 0,
+        });
+      }
+    }
+    emit_sync_progress(app, "push", "encrypt", "正在压缩并加密快照…", 65, false);
     let encrypted = Self::encrypt_sync_bundle_async(payload, passphrase.clone()).await?;
     let size_bytes = encrypted.len();
+    emit_sync_progress(app, "push", "upload", "正在上传加密快照…", 82, false);
     let (remote_url, resolved_gist_id, uploaded_rev) = if cfg.provider == CloudSyncProvider::SelfHosted {
       let (clean_base, rev) = crate::self_hosted_sync::push_snapshot_with_revision(
         app,
@@ -2627,7 +2733,13 @@ impl SessionManager {
     self
       .last_pushed_mutation_version
       .store(ver, Ordering::SeqCst);
+    self.last_manual_push_at_ms.store(now_ms(), Ordering::Relaxed);
+    *self
+      .last_pushed_bundle_hash
+      .lock()
+      .unwrap_or_else(|e| e.into_inner()) = Some(content_hash);
     self.reset_cloud_auto_push_backoff();
+    emit_sync_progress(app, "push", "done", "上传完成", 100, true);
     if let Some(rev) = uploaded_rev {
       let mut locked = self.inner.lock().await;
       locked.store.settings.webdav.last_remote_revision = rev;
@@ -2668,6 +2780,7 @@ impl SessionManager {
     )
     .await
     .map_err(|_| "后台正在执行云同步，请稍后几秒重试".to_string())?;
+    emit_sync_progress(app, "pull", "download", "正在下载云端加密快照…", 15, false);
     let (encrypted, pulled_rev) = if cfg.provider == CloudSyncProvider::SelfHosted {
       match crate::self_hosted_sync::pull_snapshot_with_revision(
         app,
@@ -2675,23 +2788,43 @@ impl SessionManager {
         &cfg.auth_token,
         None,
       )
-      .await?
+      .await
       {
-        crate::self_hosted_sync::SnapshotPullOutcome::Downloaded { payload, revision } => {
+        Ok(crate::self_hosted_sync::SnapshotPullOutcome::Downloaded { payload, revision }) => {
           (payload, (revision > 0).then_some(revision))
         }
-        crate::self_hosted_sync::SnapshotPullOutcome::NotModified => {
+        Ok(crate::self_hosted_sync::SnapshotPullOutcome::NotModified) => {
+          emit_sync_progress(app, "pull", "done", "尚无云端快照", 100, true);
           return Err("自建同步服务尚无云端快照".to_string());
+        }
+        Err(e) => {
+          emit_sync_progress(app, "pull", "error", "下载失败", 100, true);
+          return Err(e);
         }
       }
     } else {
-      (
-        crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?,
-        None,
-      )
+      match crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await {
+        Ok(data) => (data, None),
+        Err(e) => {
+          emit_sync_progress(app, "pull", "error", "下载失败", 100, true);
+          return Err(e);
+        }
+      }
     };
-    let payload = Self::decrypt_sync_bundle_async(encrypted, passphrase.clone()).await?;
+    emit_sync_progress(app, "pull", "decrypt", "正在解密并解压快照…", 28, false);
+    let payload = match Self::decrypt_sync_bundle_async(encrypted, passphrase.clone()).await {
+      Ok(p) => p,
+      Err(e) => {
+        emit_sync_progress(app, "pull", "error", "解密失败", 100, true);
+        return Err(e);
+      }
+    };
     crate::observability::record_feature("sync.pull");
+    let pulled_hash = crate::sync_bundle::compute_sync_bundle_content_hash(&payload);
+    *self
+      .last_pushed_bundle_hash
+      .lock()
+      .unwrap_or_else(|e| e.into_inner()) = Some(pulled_hash);
     if let Some(rev) = pulled_rev {
       let mut locked = self.inner.lock().await;
       locked.store.settings.webdav.last_remote_revision = rev;
@@ -3754,6 +3887,21 @@ impl SessionManager {
     let _ = (cold_filled_this_round, remaining_cold_missing);
 
     let new_exported_at = payload.exported_at_ms;
+    let content_hash = crate::sync_bundle::compute_sync_bundle_content_hash(&payload);
+    let same_hash = self
+      .last_pushed_bundle_hash
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .as_deref()
+      == Some(content_hash.as_str());
+    if same_hash && trigger != CloudAutoPushTrigger::Immediate {
+      self
+        .last_pushed_mutation_version
+        .store(target_ver, Ordering::SeqCst);
+      let outcome = CloudAutoPushOutcome::Skipped;
+      record_outcome(&outcome);
+      return outcome;
+    }
     let encrypted = match Self::encrypt_sync_bundle_async(payload, cfg.sync_passphrase.clone()).await {
       Ok(b) => b,
       Err(err) => {
@@ -3799,6 +3947,10 @@ impl SessionManager {
             .last_pushed_mutation_version
             .store(target_ver, Ordering::SeqCst);
         }
+        *self
+          .last_pushed_bundle_hash
+          .lock()
+          .unwrap_or_else(|e| e.into_inner()) = Some(content_hash);
         let status_label = if trigger == CloudAutoPushTrigger::Immediate {
           "登录态变更已自动同步至云端".to_string()
         } else {
@@ -3934,26 +4086,36 @@ impl SessionManager {
     }
     let mut uploaded = HashMap::<String, String>::new();
     let cache_dir = app_data_dir.join("media_cache");
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
     for fname in pending_files {
       let path = cache_dir.join(&fname);
-      let Ok(meta) = std::fs::metadata(&path) else {
-        continue;
-      };
-      if meta.len() == 0 || meta.len() > crate::sync_bundle::MAX_SYNC_BLOB_RAW_BYTES as u64 {
-        continue;
-      }
-      let Ok(bytes) = tokio::fs::read(&path).await else {
-        continue;
-      };
-      if let Ok(sha) = crate::self_hosted_sync::upload_encrypted_blob(
-        app,
-        url,
-        token,
-        passphrase,
-        &bytes,
-      )
-      .await
-      {
+      let app_c = app.clone();
+      let url_c = url.to_string();
+      let token_c = token.to_string();
+      let pass_c = passphrase.to_string();
+      let sem_c = Arc::clone(&sem);
+      set.spawn(async move {
+        let _permit = sem_c.acquire_owned().await.ok()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        if meta.len() == 0 || meta.len() > crate::sync_bundle::MAX_SYNC_BLOB_RAW_BYTES as u64 {
+          return None;
+        }
+        let bytes = tokio::fs::read(&path).await.ok()?;
+        let sha = crate::self_hosted_sync::upload_encrypted_blob(
+          &app_c,
+          &url_c,
+          &token_c,
+          &pass_c,
+          &bytes,
+        )
+        .await
+        .ok()?;
+        Some((fname, sha))
+      });
+    }
+    while let Some(res) = set.join_next().await {
+      if let Ok(Some((fname, sha))) = res {
         uploaded.insert(fname, sha);
       }
     }
@@ -4251,6 +4413,14 @@ impl SessionManager {
     let mut pending_cancels: Vec<(AccountKey, String)> = Vec::new();
     let mut pending_remote_tool_calls: Vec<crate::extensions::InboundRemoteToolCall> = Vec::new();
     let mut pending_remote_result_ids: Vec<(String, RemoteToolExecResult)> = Vec::new();
+    let mut pending_status_requests: Vec<(String, String)> = Vec::new();
+    let mut pending_status_reports: Vec<PeerDeviceAccountReport> = Vec::new();
+    let mut pending_cookie_pull_requests: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut pending_cookie_pushes: Vec<(
+      String,
+      String,
+      Vec<crate::self_hosted_sync::ForcedAccountCookieItem>,
+    )> = Vec::new();
     let mut immediate_tool_rejects: Vec<(String, String, String)> = Vec::new();
     let snap_opt = {
       let mut locked = self.inner.lock().await;
@@ -4933,6 +5103,72 @@ impl SessionManager {
               },
             ));
           }
+          crate::self_hosted_sync::SyncEventPayload::AccountAuthStatusRequest {
+            request_id,
+            requester_device_id,
+            requested_at_ms: _,
+          } => {
+            if requester_device_id.trim() != local_device_id {
+              pending_status_requests.push((request_id, requester_device_id));
+            }
+          }
+          crate::self_hosted_sync::SyncEventPayload::AccountAuthStatusReport {
+            request_id: _,
+            device_id,
+            device_name,
+            platform: rep_platform,
+            reported_at_ms,
+            accounts,
+          } => {
+            let clean_id = device_id.trim().to_string();
+            if !clean_id.is_empty() && clean_id != local_device_id {
+              pending_status_reports.push(PeerDeviceAccountReport {
+                device_id: clean_id,
+                device_name,
+                platform: rep_platform,
+                reported_at_ms,
+                accounts,
+              });
+            }
+          }
+          crate::self_hosted_sync::SyncEventPayload::AccountCookiePullRequest {
+            request_id,
+            requester_device_id,
+            target_device_id,
+            account_keys,
+          } => {
+            if requester_device_id.trim() == local_device_id {
+              continue;
+            }
+            let for_us = target_device_id
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .is_none_or(|tid| tid == local_device_id);
+            if for_us && !account_keys.is_empty() {
+              pending_cookie_pull_requests.push((request_id, requester_device_id, account_keys));
+            }
+          }
+          crate::self_hosted_sync::SyncEventPayload::AccountCookiePush {
+            request_id,
+            source_device_id,
+            source_device_name,
+            target_device_id,
+            force: _,
+            accounts,
+          } => {
+            if source_device_id.trim() == local_device_id {
+              continue;
+            }
+            let for_us = target_device_id
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .is_none_or(|tid| tid == local_device_id);
+            if for_us && !accounts.is_empty() {
+              pending_cookie_pushes.push((request_id, source_device_name, accounts));
+            }
+          }
         }
       }
 
@@ -5042,6 +5278,149 @@ impl SessionManager {
           call,
         );
       }
+    }
+    if !pending_status_reports.is_empty() {
+      let mut updated = false;
+      {
+        let mut map = self
+          .peer_account_reports
+          .lock()
+          .unwrap_or_else(|e| e.into_inner());
+        for rep in pending_status_reports {
+          map.insert(rep.device_id.clone(), rep);
+          updated = true;
+        }
+      }
+      if updated {
+        let all = self.get_peer_account_statuses();
+        let _ = app.emit("sync-peer-accounts-updated", &all);
+      }
+    }
+    if !pending_status_requests.is_empty() {
+      let (webdav_cfg, local_dev_id, accounts_summary) = {
+        let locked = self.inner.lock().await;
+        let sc = self
+          .sync_cookie_cache
+          .lock()
+          .unwrap_or_else(|e| e.into_inner());
+        let list: Vec<crate::self_hosted_sync::PeerAccountAuthSummary> = locked
+          .store
+          .accounts
+          .iter()
+          .map(|a| {
+            let ks = format!("{}:{}", a.provider_id.as_str(), a.uuid);
+            let cookie_count = sc.get(&ks).map(|v| v.len()).unwrap_or(0);
+            let auth_state = match a.auth_state {
+              AuthState::Authenticated => "authenticated",
+              AuthState::LoggedOut => "logged_out",
+              AuthState::Unknown => "unknown",
+            }
+            .to_string();
+            crate::self_hosted_sync::PeerAccountAuthSummary {
+              provider_id: a.provider_id.as_str().to_string(),
+              uuid: a.uuid.clone(),
+              alias: a.alias.clone(),
+              auth_state,
+              auth_updated_at_ms: a.auth_updated_at_ms,
+              cookie_count,
+              cookie_expires_at_ms: a.cookie_expires_at_ms,
+            }
+          })
+          .collect();
+        (
+          locked.store.settings.webdav.clone(),
+          locked.store.settings.webdav.sync_device_id.clone(),
+          list,
+        )
+      };
+      let dev_name = crate::self_hosted_sync::default_device_name();
+      let plat = platform::current_platform_name().to_string();
+      for (request_id, _requester) in pending_status_requests {
+        Self::spawn_self_hosted_event_push(
+          app,
+          &webdav_cfg,
+          &self.self_hosted_rt,
+          "account_auth_status_report",
+          format!("{local_dev_id}:{request_id}"),
+          crate::self_hosted_sync::SyncEventPayload::AccountAuthStatusReport {
+            request_id,
+            device_id: local_dev_id.clone(),
+            device_name: dev_name.clone(),
+            platform: plat.clone(),
+            reported_at_ms: now_ms(),
+            accounts: accounts_summary.clone(),
+          },
+        );
+      }
+    }
+    for (request_id, requester_device_id, account_keys) in pending_cookie_pull_requests {
+      let mgr_c = Arc::clone(self);
+      let app_c = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let Ok((payload, _)) = mgr_c
+          .build_sync_bundle_payload(&app_c, false, Some(&account_keys), false, false, true)
+          .await
+        else {
+          return;
+        };
+        let items: Vec<crate::self_hosted_sync::ForcedAccountCookieItem> = payload
+          .accounts
+          .into_iter()
+          .filter_map(|acc| {
+            let ks = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
+            let cookies = payload.account_cookies.get(&ks).cloned().unwrap_or_default();
+            let dot_oauth = payload.dot_oauth_credentials.get(&ks).cloned();
+            if cookies.is_empty() && dot_oauth.is_none() {
+              return None;
+            }
+            Some(crate::self_hosted_sync::ForcedAccountCookieItem {
+              account: acc,
+              cookies,
+              dot_oauth,
+            })
+          })
+          .collect();
+        if items.is_empty() {
+          return;
+        }
+        let (webdav_cfg, local_dev_id) = {
+          let locked = mgr_c.inner.lock().await;
+          (
+            locked.store.settings.webdav.clone(),
+            locked.store.settings.webdav.sync_device_id.clone(),
+          )
+        };
+        Self::spawn_self_hosted_event_push(
+          &app_c,
+          &webdav_cfg,
+          &mgr_c.self_hosted_rt,
+          "account_cookie_push",
+          format!("{local_dev_id}:{request_id}"),
+          crate::self_hosted_sync::SyncEventPayload::AccountCookiePush {
+            request_id,
+            source_device_id: local_dev_id,
+            source_device_name: crate::self_hosted_sync::default_device_name(),
+            target_device_id: Some(requester_device_id),
+            force: true,
+            accounts: items,
+          },
+        );
+      });
+    }
+    for (request_id, source_name, items) in pending_cookie_pushes {
+      let mgr_c = Arc::clone(self);
+      let app_c = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let count = mgr_c
+          .apply_forced_account_cookies(&app_c, items, &source_name)
+          .await
+          .unwrap_or(0);
+        if let Ok(mut map) = mgr_c.force_pull_waiters.lock() {
+          if let Some(tx) = map.remove(&request_id) {
+            let _ = tx.send((source_name, count));
+          }
+        }
+      });
     }
     Ok(applied_count)
   }
@@ -5898,6 +6277,398 @@ impl SessionManager {
   pub async fn bind_account_email(&self, email: String, code: String) -> Result<String, String> {
     let (url, token, _) = self.resolve_logged_account_credentials().await?;
     crate::welfare::bind_account_email(&url, &token, &email, &code).await
+  }
+
+  pub fn get_peer_account_statuses(&self) -> Vec<PeerDeviceAccountReport> {
+    let mut list: Vec<PeerDeviceAccountReport> = self
+      .peer_account_reports
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .values()
+      .cloned()
+      .collect();
+    list.sort_by(|a, b| b.reported_at_ms.cmp(&a.reported_at_ms));
+    list
+  }
+
+  pub async fn request_peer_account_statuses(
+    &self,
+    app: &AppHandle,
+  ) -> Result<Vec<PeerDeviceAccountReport>, String> {
+    let (webdav_cfg, local_dev_id) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.webdav.clone(),
+        locked.store.settings.webdav.sync_device_id.clone(),
+      )
+    };
+    if webdav_cfg.provider != CloudSyncProvider::SelfHosted
+      || webdav_cfg.url.trim().is_empty()
+      || webdav_cfg.auth_token.trim().is_empty()
+      || webdav_cfg.sync_passphrase.trim().chars().count() < 4
+    {
+      return Err("请先登录并开启官方/自建 E2EE 实时同步".to_string());
+    }
+    let request_id = Uuid::new_v4().to_string();
+    Self::spawn_self_hosted_event_push(
+      app,
+      &webdav_cfg,
+      &self.self_hosted_rt,
+      "account_auth_status_request",
+      request_id.clone(),
+      crate::self_hosted_sync::SyncEventPayload::AccountAuthStatusRequest {
+        request_id,
+        requester_device_id: local_dev_id,
+        requested_at_ms: now_ms(),
+      },
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    Ok(self.get_peer_account_statuses())
+  }
+
+  pub(super) async fn apply_forced_account_cookies(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    items: Vec<crate::self_hosted_sync::ForcedAccountCookieItem>,
+    source_label: &str,
+  ) -> Result<usize, String> {
+    if items.is_empty() {
+      return Ok(0);
+    }
+    let mut applied = 0usize;
+    let mut pending_writes = Vec::new();
+    let mut pending_dots = Vec::new();
+    let mut reload_keys = Vec::new();
+    {
+      let mut locked = self.inner.lock().await;
+      let profiles_root = locked.app_data_dir.join("profiles");
+      for item in items {
+        let key = AccountKey {
+          provider_id: item.account.provider_id.clone(),
+          uuid: item.account.uuid.clone(),
+        };
+        let Some(spec) = resolve_provider(&key.provider_id) else {
+          continue;
+        };
+        if let Some(existing) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        {
+          existing.alias = item.account.alias.clone();
+          if item.account.avatar_url.is_some() {
+            existing.avatar_url = item.account.avatar_url.clone();
+          }
+          existing.auth_updated_at_ms = now_ms();
+          existing.cookie_expires_at_ms = None;
+          existing.cookie_session_only = false;
+        } else {
+          let mut added = item.account.clone();
+          added.auth_updated_at_ms = now_ms();
+          added.auth_state = AuthState::Unknown;
+          locked.store.accounts.push(added);
+        }
+        locked.account_page_errors.remove(&key);
+        #[cfg(desktop)]
+        locked.cookie_checked_at.remove(&key);
+        let pdir = profiles_root.join(&key.uuid);
+        if !item.cookies.is_empty() {
+          pending_writes.push((key.clone(), spec.clone(), pdir.clone(), item.cookies));
+        }
+        if let Some(creds) = item.dot_oauth {
+          pending_dots.push((key.clone(), pdir, creds));
+        }
+        reload_keys.push(key);
+      }
+      let _ = locked.persist_metadata();
+    }
+
+    for (key, pdir, creds) in pending_dots {
+      if crate::protocol_dot::save_oauth_credentials(&pdir, &creds).is_ok() {
+        applied += 1;
+        if !reload_keys.contains(&key) {
+          reload_keys.push(key);
+        }
+      }
+    }
+
+    for (key, spec, profile_dir, raw_specs) in pending_writes {
+      let specs = Self::normalize_synced_cookie_specs(&raw_specs);
+      if specs.is_empty() {
+        continue;
+      }
+      let Ok(url) = Url::parse(&spec.info.entry_url) else {
+        continue;
+      };
+      let proxy_raw = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .and_then(|a| {
+            Self::resolve_account_effective_proxy(&locked.store, a)
+              .ok()
+              .flatten()
+              .map(|u| u.to_string())
+          })
+          .unwrap_or_default()
+      };
+      let clear_hosts = spec.cookie_hosts();
+      #[cfg(any(windows, target_os = "linux"))]
+      let wrote = {
+        let in_warm = {
+          let locked = self.inner.lock().await;
+          locked.warm_pool.contains_key(&key)
+        };
+        if !in_warm {
+          Self::save_deferred_windows_cookies(&profile_dir, &specs, &clear_hosts).is_ok()
+        } else {
+          self
+            .write_imported_cookies_to_store(
+              app,
+              &key,
+              &url,
+              &proxy_raw,
+              &profile_dir,
+              &specs,
+              &clear_hosts,
+            )
+            .await
+            .is_ok()
+        }
+      };
+      #[cfg(not(any(windows, target_os = "linux")))]
+      let wrote = self
+        .write_imported_cookies_to_store(
+          app,
+          &key,
+          &url,
+          &proxy_raw,
+          &profile_dir,
+          &specs,
+          &clear_hosts,
+        )
+        .await
+        .is_ok();
+      if wrote {
+        if key.provider_id.is_plugin() {
+          let dir = self.app_data_dir().await;
+          crate::extensions::invalidate_plugin_session_tokens(&dir, &key.provider_id, &key.uuid);
+        }
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          cache.remove(&key);
+        }
+        self
+          .sync_cookie_cache
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .insert(format!("{}:{}", key.provider_id.as_str(), key.uuid), specs);
+        applied += 1;
+      }
+    }
+
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(format!(
+        "已从「{source_label}」强制覆盖写入 {applied} 个账号登录态，正在校验…"
+      ));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    let _ = app.emit(
+      "sync-force-result",
+      serde_json::json!({ "source": source_label, "applied": applied }),
+    );
+
+    for key in reload_keys {
+      let mgr_r = Arc::clone(self);
+      let app_r = app.clone();
+      tauri::async_runtime::spawn(async move {
+        #[cfg(desktop)]
+        {
+          let should_reload = {
+            let locked = mgr_r.inner.lock().await;
+            locked.active_slot.as_ref().is_some_and(|s| s.account_key == key)
+              || locked.warm_pool.contains_key(&key)
+          };
+          if should_reload {
+            let _ = mgr_r
+              .reload_account(&app_r, key.provider_id.as_str(), &key.uuid)
+              .await;
+          }
+        }
+        if key.provider_id.is_cue() {
+          let _ = mgr_r.refresh_cue_account_status(&app_r, &key.uuid).await;
+        } else if key.provider_id.is_dot()
+          || key.provider_id.is_gemini()
+          || key.provider_id.is_xiaodou()
+          || crate::agent_backend::is_plugin_protocol_capable(&key.provider_id)
+        {
+          let _ = mgr_r
+            .refresh_lightweight_account_status(&app_r, key, false)
+            .await;
+        }
+      });
+    }
+    Ok(applied)
+  }
+
+  pub async fn force_sync_selected_accounts(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account_keys: Vec<String>,
+    direction: String,
+    target_device_id: Option<String>,
+  ) -> Result<String, String> {
+    let clean_keys: Vec<String> = account_keys
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .collect();
+    if clean_keys.is_empty() {
+      return Err("请先勾选至少一个账号".to_string());
+    }
+    let (webdav_cfg, local_dev_id) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.webdav.clone(),
+        locked.store.settings.webdav.sync_device_id.clone(),
+      )
+    };
+    if webdav_cfg.provider != CloudSyncProvider::SelfHosted
+      || webdav_cfg.url.trim().is_empty()
+      || webdav_cfg.auth_token.trim().is_empty()
+      || webdav_cfg.sync_passphrase.trim().chars().count() < 4
+    {
+      return Err("请先登录并开启官方/自建 E2EE 实时同步".to_string());
+    }
+    let clean_target = target_device_id
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty());
+
+    if direction.trim().eq_ignore_ascii_case("push") {
+      let (payload, _) = self
+        .build_sync_bundle_payload(app, false, Some(&clean_keys), false, false, true)
+        .await?;
+      let items: Vec<crate::self_hosted_sync::ForcedAccountCookieItem> = payload
+        .accounts
+        .into_iter()
+        .filter_map(|acc| {
+          let ks = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
+          let cookies = payload.account_cookies.get(&ks).cloned().unwrap_or_default();
+          let dot_oauth = payload.dot_oauth_credentials.get(&ks).cloned();
+          if cookies.is_empty() && dot_oauth.is_none() {
+            return None;
+          }
+          Some(crate::self_hosted_sync::ForcedAccountCookieItem {
+            account: acc,
+            cookies,
+            dot_oauth,
+          })
+        })
+        .collect();
+      if items.is_empty() {
+        return Err("所选账号本机暂无可用登录态 Cookie 可推送".to_string());
+      }
+      let cnt = items.len();
+      let request_id = Uuid::new_v4().to_string();
+      Self::spawn_self_hosted_event_push(
+        app,
+        &webdav_cfg,
+        &self.self_hosted_rt,
+        "account_cookie_push",
+        request_id.clone(),
+        crate::self_hosted_sync::SyncEventPayload::AccountCookiePush {
+          request_id,
+          source_device_id: local_dev_id,
+          source_device_name: crate::self_hosted_sync::default_device_name(),
+          target_device_id: clean_target.filter(|t| t != "cloud_snapshot"),
+          force: true,
+          accounts: items,
+        },
+      );
+      return Ok(format!("已向在线设备强推 {cnt} 个账号的最新登录态"));
+    }
+
+    if clean_target.as_deref() != Some("cloud_snapshot") {
+      let request_id = Uuid::new_v4().to_string();
+      let (tx, rx) = tokio::sync::oneshot::channel();
+      self
+        .force_pull_waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(request_id.clone(), tx);
+      Self::spawn_self_hosted_event_push(
+        app,
+        &webdav_cfg,
+        &self.self_hosted_rt,
+        "account_cookie_pull_request",
+        request_id.clone(),
+        crate::self_hosted_sync::SyncEventPayload::AccountCookiePullRequest {
+          request_id: request_id.clone(),
+          requester_device_id: local_dev_id,
+          target_device_id: clean_target.clone(),
+          account_keys: clean_keys.clone(),
+        },
+      );
+      if let Ok(Ok((src, count))) =
+        tokio::time::timeout(std::time::Duration::from_secs(8), rx).await
+      {
+        return Ok(format!("已从「{src}」强拉并覆盖 {count} 个账号登录态"));
+      }
+      self
+        .force_pull_waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&request_id);
+    }
+
+    let snap_bytes = match crate::self_hosted_sync::pull_snapshot_with_revision(
+      app,
+      &webdav_cfg.url,
+      &webdav_cfg.auth_token,
+      None,
+    )
+    .await?
+    {
+      crate::self_hosted_sync::SnapshotPullOutcome::Downloaded { payload, .. } => payload,
+      crate::self_hosted_sync::SnapshotPullOutcome::NotModified => {
+        return Err("在线设备未响应，且云端暂无可用快照".to_string());
+      }
+    };
+    let payload =
+      Self::decrypt_sync_bundle_async(snap_bytes, webdav_cfg.sync_passphrase.clone()).await?;
+    let key_set: HashSet<String> = clean_keys.into_iter().collect();
+    let items: Vec<crate::self_hosted_sync::ForcedAccountCookieItem> = payload
+      .accounts
+      .into_iter()
+      .filter_map(|acc| {
+        let ks = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
+        if !key_set.contains(&ks) {
+          return None;
+        }
+        let cookies = payload.account_cookies.get(&ks).cloned().unwrap_or_default();
+        let dot_oauth = payload.dot_oauth_credentials.get(&ks).cloned();
+        if cookies.is_empty() && dot_oauth.is_none() {
+          return None;
+        }
+        Some(crate::self_hosted_sync::ForcedAccountCookieItem {
+          account: acc,
+          cookies,
+          dot_oauth,
+        })
+      })
+      .collect();
+    if items.is_empty() {
+      return Err("在线设备未响应，且云端快照中无所选账号的有效登录态".to_string());
+    }
+    let applied = self
+      .apply_forced_account_cookies(app, items, "云端快照")
+      .await?;
+    Ok(format!("已从云端快照强拉并覆盖 {applied} 个账号登录态"))
   }
 }
 

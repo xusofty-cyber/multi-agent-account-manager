@@ -1216,6 +1216,16 @@ struct RemoteToolExecResult {
   outbound_file_size_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerDeviceAccountReport {
+  pub device_id: String,
+  pub device_name: String,
+  pub platform: String,
+  pub reported_at_ms: u64,
+  pub accounts: Vec<crate::self_hosted_sync::PeerAccountAuthSummary>,
+}
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -1241,6 +1251,10 @@ pub struct SessionManager {
   webdav_sync_lock: tokio::sync::Mutex<()>,
   cloud_push_state: std::sync::Mutex<CloudAutoPushState>,
   sync_cookie_cache: std::sync::Mutex<HashMap<String, Vec<crate::platform::ImportedCookieSpec>>>,
+  last_pushed_bundle_hash: std::sync::Mutex<Option<String>>,
+  last_manual_push_at_ms: AtomicU64,
+  peer_account_reports: std::sync::Mutex<HashMap<String, PeerDeviceAccountReport>>,
+  force_pull_waiters: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, usize)>>>,
   #[cfg(desktop)]
   download_counter: AtomicU64,
   #[cfg(desktop)]
@@ -1437,6 +1451,10 @@ impl SessionManager {
       webdav_sync_lock: tokio::sync::Mutex::new(()),
       cloud_push_state: std::sync::Mutex::new(CloudAutoPushState::default()),
       sync_cookie_cache: std::sync::Mutex::new(HashMap::new()),
+      last_pushed_bundle_hash: std::sync::Mutex::new(None),
+      last_manual_push_at_ms: AtomicU64::new(0),
+      peer_account_reports: std::sync::Mutex::new(HashMap::new()),
+      force_pull_waiters: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),
       #[cfg(desktop)]

@@ -2,7 +2,7 @@ name: Build installers
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!*-community"]
   workflow_dispatch:
     inputs:
       android_variant:
@@ -16,6 +16,16 @@ on:
         type: boolean
         default: false
         required: false
+      republish_community_run_id:
+        description: Optional workflow run ID to republish Community Release from existing artifacts
+        type: string
+        default: ""
+        required: false
+      republish_tag:
+        description: Release tag when republishing (e.g. v0.10.0)
+        type: string
+        default: ""
+        required: false
 
 permissions:
   contents: read
@@ -27,6 +37,7 @@ concurrency:
 jobs:
   desktop:
     name: ${{ matrix.name }}
+    if: github.event_name != 'workflow_dispatch' || inputs.republish_community_run_id == ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
     strategy:
@@ -192,6 +203,9 @@ jobs:
           fi
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
+        env:
+          MACOS_SELF_SIGN_P12_B64: ${{ secrets.MACOS_SELF_SIGN_P12_B64 }}
+          MACOS_SELF_SIGN_PASSWORD: ${{ secrets.MACOS_SELF_SIGN_PASSWORD }}
         run: |
           macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
           dmg_dir="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
@@ -201,6 +215,29 @@ jobs:
             exit 1
           fi
           app_name=$(basename "$app_path")
+          if [ -n "${MACOS_SELF_SIGN_P12_B64:-}" ] && [ -n "${MACOS_SELF_SIGN_PASSWORD:-}" ]; then
+            umask 077
+            sign_p12="$RUNNER_TEMP/diehao-self-sign.p12"
+            sign_kc="$RUNNER_TEMP/diehao-self-sign.keychain-db"
+            sign_kc_pass=$(openssl rand -hex 16)
+            cleanup_sign() {
+              security delete-keychain "$sign_kc" >/dev/null 2>&1 || true
+              rm -f "$sign_p12"
+            }
+            trap cleanup_sign EXIT
+            printf '%s' "$MACOS_SELF_SIGN_P12_B64" | base64 --decode > "$sign_p12"
+            security create-keychain -p "$sign_kc_pass" "$sign_kc"
+            security set-keychain-settings -lut 21600 "$sign_kc"
+            security unlock-keychain -p "$sign_kc_pass" "$sign_kc"
+            security import "$sign_p12" -k "$sign_kc" -P "$MACOS_SELF_SIGN_PASSWORD" -A -T /usr/bin/codesign
+            security list-keychains -d user -s "$sign_kc" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$sign_kc_pass" "$sign_kc" >/dev/null
+            codesign --force --deep --sign "Diehao Code Signing" --keychain "$sign_kc" "$app_path"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+            codesign -dv -r - "$app_path" 2>&1 || true
+            cleanup_sign
+            trap - EXIT
+          fi
           COPYFILE_DISABLE=1 tar -czf "$macos_dir/account-manager-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
 
           dmg_stage="$RUNNER_TEMP/dmg-stage"
@@ -345,6 +382,9 @@ jobs:
           fi
       - name: Pack macOS Community DMG and update archive
         if: matrix.name == 'macOS'
+        env:
+          MACOS_SELF_SIGN_P12_B64: ${{ secrets.MACOS_SELF_SIGN_P12_B64 }}
+          MACOS_SELF_SIGN_PASSWORD: ${{ secrets.MACOS_SELF_SIGN_PASSWORD }}
         run: |
           macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
           dmg_dir="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
@@ -354,6 +394,29 @@ jobs:
             exit 1
           fi
           app_name=$(basename "$app_path")
+          if [ -n "${MACOS_SELF_SIGN_P12_B64:-}" ] && [ -n "${MACOS_SELF_SIGN_PASSWORD:-}" ]; then
+            umask 077
+            sign_p12="$RUNNER_TEMP/diehao-self-sign.p12"
+            sign_kc="$RUNNER_TEMP/diehao-self-sign.keychain-db"
+            sign_kc_pass=$(openssl rand -hex 16)
+            cleanup_sign() {
+              security delete-keychain "$sign_kc" >/dev/null 2>&1 || true
+              rm -f "$sign_p12"
+            }
+            trap cleanup_sign EXIT
+            printf '%s' "$MACOS_SELF_SIGN_P12_B64" | base64 --decode > "$sign_p12"
+            security create-keychain -p "$sign_kc_pass" "$sign_kc"
+            security set-keychain-settings -lut 21600 "$sign_kc"
+            security unlock-keychain -p "$sign_kc_pass" "$sign_kc"
+            security import "$sign_p12" -k "$sign_kc" -P "$MACOS_SELF_SIGN_PASSWORD" -A -T /usr/bin/codesign
+            security list-keychains -d user -s "$sign_kc" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$sign_kc_pass" "$sign_kc" >/dev/null
+            codesign --force --deep --sign "Diehao Code Signing" --keychain "$sign_kc" "$app_path"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+            codesign -dv -r - "$app_path" 2>&1 || true
+            cleanup_sign
+            trap - EXIT
+          fi
           COPYFILE_DISABLE=1 tar -czf "$macos_dir/community-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
 
           dmg_stage="$RUNNER_TEMP/dmg-stage-community"
@@ -385,6 +448,7 @@ jobs:
 
   android:
     name: Android
+    if: github.event_name != 'workflow_dispatch' || inputs.republish_community_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     env:
@@ -931,6 +995,7 @@ jobs:
 
   ios:
     name: iOS (Unsigned IPA)
+    if: github.event_name != 'workflow_dispatch' || inputs.republish_community_run_id == ''
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -1361,3 +1426,190 @@ jobs:
                 --notes-file "$cpub_dir/release-notes-community.txt"
             fi
           fi
+          gh release upload "$RELEASE_TAG" "$cpub_dir/latest-community.json" --clobber
+
+  republish-community:
+    name: Republish Community Release
+    if: github.event_name == 'workflow_dispatch' && inputs.republish_community_run_id != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v7
+        with:
+          name: community-macos-universal-dmg
+          path: ${{ runner.temp }}/artifacts/community-macos
+          run-id: ${{ inputs.republish_community_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: community-windows-x64-nsis
+          path: ${{ runner.temp }}/artifacts/community-windows
+          run-id: ${{ inputs.republish_community_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: community-linux-x64-bundles
+          path: ${{ runner.temp }}/artifacts/community-linux
+          run-id: ${{ inputs.republish_community_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: community-android-universal-release
+          path: ${{ runner.temp }}/artifacts/community-android
+          run-id: ${{ inputs.republish_community_run_id }}
+          github-token: ${{ github.token }}
+      - name: Prepare community release assets and manifest
+        env:
+          INPUT_TAG: ${{ inputs.republish_tag }}
+        run: |
+          cpub_dir="$RUNNER_TEMP/publish-community"
+          mkdir -p "$cpub_dir"
+
+          cmac_tar=$(find "$RUNNER_TEMP/artifacts/community-macos" -name '*.app.tar.gz' -type f | head -n 1)
+          cmac_dmg=$(find "$RUNNER_TEMP/artifacts/community-macos" -name '*.dmg' -type f | head -n 1)
+          cwin_exe=$(find "$RUNNER_TEMP/artifacts/community-windows" -name '*-setup.exe' -type f | head -n 1)
+          clinux_deb=$(find "$RUNNER_TEMP/artifacts/community-linux" -name '*.deb' -type f | head -n 1)
+          clinux_appimage=$(find "$RUNNER_TEMP/artifacts/community-linux" -name '*.AppImage' -type f | head -n 1)
+          candroid_apk=$(find "$RUNNER_TEMP/artifacts/community-android" -name '*-release.apk' -type f | head -n 1)
+
+          if [ -z "$cmac_tar" ] || [ -z "$cmac_dmg" ] || [ -z "$cwin_exe" ] || [ -z "$clinux_deb" ] || [ -z "$clinux_appimage" ] || [ -z "$candroid_apk" ]; then
+            echo "Missing required community build artifact(s)" >&2
+            exit 1
+          fi
+
+          cp "$cmac_tar" "$cpub_dir/community-macos-universal.app.tar.gz"
+          cp "$cmac_dmg" "$cpub_dir/community-macos-universal.dmg"
+          cp "$cwin_exe" "$cpub_dir/community-windows-x64-setup.exe"
+          cp "$clinux_deb" "$cpub_dir/community-linux-x64.deb"
+          cp "$clinux_appimage" "$cpub_dir/community-linux-x64.AppImage"
+          cp "$candroid_apk" "$cpub_dir/community-android-universal-release.apk"
+
+          cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+            version=$(printf '%s' "$tag" | sed 's/^[vV]//')
+          else
+            version="$cfg_version"
+            tag="v${version}"
+          fi
+          ctag="${tag}-community"
+          src_sha=$(git rev-parse "${tag}^{commit}" 2>/dev/null || printf '%s' "$GITHUB_SHA")
+
+          cmac_sha=$(sha256sum "$cpub_dir/community-macos-universal.app.tar.gz" | awk '{print $1}')
+          cmac_size=$(stat -c%s "$cpub_dir/community-macos-universal.app.tar.gz")
+          cwin_sha=$(sha256sum "$cpub_dir/community-windows-x64-setup.exe" | awk '{print $1}')
+          cwin_size=$(stat -c%s "$cpub_dir/community-windows-x64-setup.exe")
+          clinux_sha=$(sha256sum "$cpub_dir/community-linux-x64.AppImage" | awk '{print $1}')
+          clinux_size=$(stat -c%s "$cpub_dir/community-linux-x64.AppImage")
+          capk_sha=$(sha256sum "$cpub_dir/community-android-universal-release.apk" | awk '{print $1}')
+          capk_size=$(stat -c%s "$cpub_dir/community-android-universal-release.apk")
+
+          cbase_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ctag}"
+          pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          prev_tag=$(git tag --sort=-creatordate | grep -vE '(-community$)' | grep -vxF "$tag" | head -n 1 || true)
+          if [ -n "$prev_tag" ]; then
+            notes=$(git log "${prev_tag}..${src_sha}" --pretty=format:"- %s" 2>/dev/null || true)
+          fi
+          if [ -z "${notes:-}" ]; then
+            notes=$(git log -n 10 "${src_sha}" --pretty=format:"- %s" 2>/dev/null || echo "Release ${tag}")
+          fi
+
+          jq -n \
+            --arg version "$version" \
+            --arg notes "$notes" \
+            --arg pub_date "$pub_date" \
+            --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${ctag}" \
+            --arg mac_url "${cbase_url}/community-macos-universal.app.tar.gz" \
+            --arg mac_sha "$cmac_sha" \
+            --argjson mac_size "$cmac_size" \
+            --arg win_url "${cbase_url}/community-windows-x64-setup.exe" \
+            --arg win_sha "$cwin_sha" \
+            --argjson win_size "$cwin_size" \
+            --arg linux_url "${cbase_url}/community-linux-x64.AppImage" \
+            --arg linux_sha "$clinux_sha" \
+            --argjson linux_size "$clinux_size" \
+            --arg apk_url "${cbase_url}/community-android-universal-release.apk" \
+            --arg apk_sha "$capk_sha" \
+            --argjson apk_size "$capk_size" \
+            '{
+              edition: "community",
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              release_page_url: $release_page_url,
+              platforms: {
+                macos: {
+                  url: $mac_url,
+                  sha256: $mac_sha,
+                  filename: "community-macos-universal.app.tar.gz",
+                  size: $mac_size
+                },
+                windows: {
+                  url: $win_url,
+                  sha256: $win_sha,
+                  filename: "community-windows-x64-setup.exe",
+                  size: $win_size
+                },
+                linux: {
+                  url: $linux_url,
+                  sha256: $linux_sha,
+                  filename: "community-linux-x64.AppImage",
+                  size: $linux_size
+                },
+                android: {
+                  url: $apk_url,
+                  sha256: $apk_sha,
+                  filename: "community-android-universal-release.apk",
+                  size: $apk_size
+                }
+              }
+            }' > "$cpub_dir/latest-community.json"
+
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "COMMUNITY_RELEASE_TAG=$ctag" >> "$GITHUB_ENV"
+          echo "SOURCE_SHA=$src_sha" >> "$GITHUB_ENV"
+          {
+            echo "# Source commit: ${src_sha}"
+            (cd "$cpub_dir" && sha256sum community-* latest-community.json)
+          } > "$cpub_dir/SHA256SUMS-community.txt"
+          {
+            printf '%s\n' "$notes"
+            echo ""
+            echo "## 叠号社区版（纯开源构建）"
+            echo "- **源码提交**：\`${src_sha}\`"
+            echo "- 仅由公开仓库源码构建，**不注入**任何私有扩展，**不配置**官方服务地址（无官方遥测、无官方热更、无公告/赞助商接口）。"
+            echo "- 官方版请前往 [叠号 ${tag}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}) 下载。"
+            echo "- **校验文件**：\`SHA256SUMS-community.txt\`；网络请求与隐私清单见仓库 \`PRIVACY.md\`。"
+          } > "$cpub_dir/release-notes-community.txt"
+      - name: Create or update community GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cpub_dir="$RUNNER_TEMP/publish-community"
+          cfiles=(
+            "$cpub_dir/community-macos-universal.app.tar.gz"
+            "$cpub_dir/community-macos-universal.dmg"
+            "$cpub_dir/community-windows-x64-setup.exe"
+            "$cpub_dir/community-linux-x64.deb"
+            "$cpub_dir/community-linux-x64.AppImage"
+            "$cpub_dir/community-android-universal-release.apk"
+            "$cpub_dir/latest-community.json"
+            "$cpub_dir/SHA256SUMS-community.txt"
+          )
+          if gh release view "$COMMUNITY_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$COMMUNITY_RELEASE_TAG" "${cfiles[@]}" --clobber
+            gh release edit "$COMMUNITY_RELEASE_TAG" --title "叠号社区版 $RELEASE_TAG" --notes-file "$cpub_dir/release-notes-community.txt" --latest=false
+          else
+            gh release create "$COMMUNITY_RELEASE_TAG" "${cfiles[@]}" \
+              --target "$GITHUB_SHA" \
+              --latest=false \
+              --title "叠号社区版 $RELEASE_TAG" \
+              --notes-file "$cpub_dir/release-notes-community.txt"
+          fi
+          gh release upload "$RELEASE_TAG" "$cpub_dir/latest-community.json" --clobber

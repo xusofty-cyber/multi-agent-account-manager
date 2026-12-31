@@ -579,7 +579,7 @@ class AccountWebActivity : AppCompatActivity() {
                 window.__maamObjectUrls = objectUrls;
                 window.__maamBlobDownloads = downloads;
                 const dlHost = (location.hostname || '').toLowerCase();
-                const skipObjectUrlHook = ['muse.ai', 'museai.com', 'hatch.ai', 'meta.ai', 'metaaiusercontent.com', 'ecto1usercontent.com', 'metaaivm.com', 'novnc.com', 'livekit.cloud', 'browserbase.com', 'e2b.dev', 'e2b.app', 'daytona.io'].some((d) => dlHost === d || dlHost.endsWith('.' + d));
+                const skipObjectUrlHook = (window !== window.top) || ['muse.ai', 'museai.com', 'hatch.ai', 'meta.ai', 'metaaiusercontent.com', 'ecto1usercontent.com', 'metaaivm.com', 'novnc.com', 'livekit.cloud', 'browserbase.com', 'e2b.dev', 'e2b.app', 'daytona.io'].some((d) => dlHost === d || dlHost.endsWith('.' + d));
                 if (!skipObjectUrlHook) {
                   const createObjectURL = URL.createObjectURL.bind(URL);
                   const revokeObjectURL = URL.revokeObjectURL.bind(URL);
@@ -717,6 +717,26 @@ class AccountWebActivity : AppCompatActivity() {
             val ver = Regex("""Chrome/(\d+(?:\.\d+)*)""").find(raw)?.groupValues?.get(1) ?: "131.0.0.0"
             return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$ver Safari/537.36"
         }
+
+        private const val DESKTOP_MODE_PREF_KEY = "webview_desktop_mode"
+        private const val DESKTOP_VIEWPORT_SCRIPT = """
+            (() => {
+              try {
+                const screenW = Math.min(window.screen && window.screen.width ? window.screen.width : 390, window.outerWidth || 390) || 390;
+                const scale = Math.min(1, Math.max(0.25, +(screenW / 1280).toFixed(4)));
+                const content = 'width=1280, initial-scale=' + scale + ', minimum-scale=0.25, maximum-scale=3.0, user-scalable=yes';
+                let meta = document.querySelector('meta[name="viewport"]');
+                if (!meta) {
+                  meta = document.createElement('meta');
+                  meta.setAttribute('name', 'viewport');
+                  (document.head || document.documentElement).appendChild(meta);
+                }
+                if (meta.getAttribute('content') !== content) {
+                  meta.setAttribute('content', content);
+                }
+              } catch (_) {}
+            })();
+        """
 
         private fun parseContentDispositionFilename(header: String?): String? {
             if (header.isNullOrBlank()) return null
@@ -1249,6 +1269,9 @@ class AccountWebActivity : AppCompatActivity() {
         runCatching { enableEdgeToEdge() }
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
+        desktopModeEnabled = applicationContext
+            .getSharedPreferences("maam_ui_prefs", Context.MODE_PRIVATE)
+            .getBoolean(DESKTOP_MODE_PREF_KEY, false)
         buildNativeHierarchy()
         val dark = isDarkUi()
         WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -1466,6 +1489,11 @@ class AccountWebActivity : AppCompatActivity() {
             }
             setOnClickListener {
                 desktopModeEnabled = !desktopModeEnabled
+                applicationContext
+                    .getSharedPreferences("maam_ui_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(DESKTOP_MODE_PREF_KEY, desktopModeEnabled)
+                    .apply()
                 updateDesktopModeButtonLabel()
                 applyUserAgentMode(mainWebView)
                 applyUserAgentMode(popupWebView)
@@ -1864,11 +1892,13 @@ class AccountWebActivity : AppCompatActivity() {
                     }
 
                     committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
+                    applyDesktopViewportIfEnabled(view)
                     AccountSessionCoordinator.emitPageCommitVisible(spec, url)
                 }
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
+                    applyDesktopViewportIfEnabled(view)
                     runCatching { view.evaluateJavascript(BLOB_DOWNLOAD_INIT_SCRIPT, null) }
                     snapshotLegacyVaultIfNeeded(spec, url)
                     spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
@@ -2115,6 +2145,9 @@ class AccountWebActivity : AppCompatActivity() {
         if (popupWebView != null) {
             destroyPopupWebView()
         }
+        val mainUri = mainWebView?.url?.let(Uri::parse)
+        isMuseCloudPopup = isCloudBrowserProvider(spec.providerId) &&
+            AccountSessionCoordinator.hostMatchesAllowed(mainUri, spec.allowedHosts)
         val popup = WebView(this)
         if (supportsMultiProfile()) {
             try {
@@ -2174,8 +2207,21 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 if (!url.isNullOrBlank() && url != "about:blank") {
                     val uri = Uri.parse(url)
+                    if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !spec.allowedHosts.any { it == "*" }) {
+                        destroyPopupWebView()
+                        AccountSessionCoordinator.emitExternalAuthUnavailable(
+                            spec.switchSeq,
+                            spec.viewInstanceId,
+                            AccountSessionLanguage.text(
+                                "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
+                                "Google OAuth requires the system browser. Sign in with email/phone or import cookies in Account Settings.",
+                            ),
+                            url,
+                        )
+                        return
+                    }
                     val connectorAllowed = spec.providerId == "muse" && isConnectorOAuthPopup
-                    val museCloudAllowed = spec.providerId == "muse" && isMuseCloudPopup &&
+                    val museCloudAllowed = isCloudBrowserProvider(spec.providerId) && isMuseCloudPopup &&
                         uri.scheme.equals("https", ignoreCase = true) && !AccountSessionCoordinator.isGoogleOAuthHost(uri)
                     if (AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) || connectorAllowed || museCloudAllowed) {
                         popupDomainLabel.text = uri.host?.takeIf { it.isNotBlank() }?.let { "🔒 $it" }
@@ -2200,7 +2246,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 val uri = Uri.parse(url)
                 val connectorAllowed = spec.providerId == "muse" && isConnectorOAuthPopup
-                val museCloudAllowed = spec.providerId == "muse" && isMuseCloudPopup &&
+                val museCloudAllowed = isCloudBrowserProvider(spec.providerId) && isMuseCloudPopup &&
                     uri.scheme.equals("https", ignoreCase = true) && !AccountSessionCoordinator.isGoogleOAuthHost(uri)
                 if (!boundOk ||
                     (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !connectorAllowed && !museCloudAllowed)
@@ -2208,6 +2254,7 @@ class AccountWebActivity : AppCompatActivity() {
                     destroyPopupWebView()
                     return
                 }
+                applyDesktopViewportIfEnabled(view)
                 unlockPopupInteraction(view, uri.host, committed = true)
             }
 
@@ -2215,6 +2262,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return
                 }
+                applyDesktopViewportIfEnabled(view)
                 runCatching { view.evaluateJavascript(BLOB_DOWNLOAD_INIT_SCRIPT, null) }
                 if (popupCommitted) {
                     popupLoadingView.visibility = View.GONE
@@ -2226,7 +2274,7 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                     val uri = Uri.parse(url)
                     val connectorAllowed = spec.providerId == "muse" && isConnectorOAuthPopup
-                    val museCloudAllowed = spec.providerId == "muse" && isMuseCloudPopup &&
+                    val museCloudAllowed = isCloudBrowserProvider(spec.providerId) && isMuseCloudPopup &&
                         uri.scheme.equals("https", ignoreCase = true) && !AccountSessionCoordinator.isGoogleOAuthHost(uri)
                     if (boundOk &&
                         (AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) || connectorAllowed || museCloudAllowed)
@@ -2335,7 +2383,7 @@ class AccountWebActivity : AppCompatActivity() {
                     ) {
                         val uri = Uri.parse(rawUrl)
                         val connectorAllowed = spec.providerId == "muse" && isConnectorOAuthPopup
-                        val museCloudAllowed = spec.providerId == "muse" && isMuseCloudPopup &&
+                        val museCloudAllowed = isCloudBrowserProvider(spec.providerId) && isMuseCloudPopup &&
                             !AccountSessionCoordinator.isGoogleOAuthHost(uri)
                         val hostAllowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
                         if (!AccountSessionCoordinator.isGoogleOAuthHost(uri) &&
@@ -2442,7 +2490,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         popupWebView = popup
         popupDomainLabel.text = ""
-        popupOverlayRoot.visibility = View.GONE
+        popupOverlayRoot.visibility = View.INVISIBLE
         popupWebContainer.removeAllViews()
         popupWebContainer.addView(
             popup,
@@ -2675,6 +2723,14 @@ class AccountWebActivity : AppCompatActivity() {
         return brokerHosts.any { host == it || host.endsWith(".$it") }
     }
 
+    private fun isCloudBrowserProvider(providerId: String): Boolean =
+        providerId == "muse" || providerId == "hark" || providerId == "cue"
+
+    private fun applyDesktopViewportIfEnabled(wv: WebView?) {
+        if (!desktopModeEnabled || wv == null) return
+        runCatching { wv.evaluateJavascript(DESKTOP_VIEWPORT_SCRIPT, null) }
+    }
+
     private fun updateDesktopModeButtonLabel() {
         if (!::desktopModeBtn.isInitialized) return
         desktopModeBtn.text = if (desktopModeEnabled) {
@@ -2895,7 +2951,10 @@ class AccountWebActivity : AppCompatActivity() {
             runCatching { request.deny() }
             return
         }
-        val originTrusted = AccountSessionCoordinator.hostMatchesAllowed(request.origin, spec.allowedHosts)
+        val originTrusted = AccountSessionCoordinator.hostMatchesAllowed(request.origin, spec.allowedHosts) ||
+            (isCloudBrowserProvider(spec.providerId) && isMuseCloudPopup && popupWebView != null &&
+                request.origin?.scheme.equals("https", ignoreCase = true) == true &&
+                !AccountSessionCoordinator.isGoogleOAuthHost(request.origin))
         val requested = request.resources ?: emptyArray()
         val targetResources = ArrayList<String>()
         for (res in requested) {
@@ -3001,12 +3060,17 @@ class AccountWebActivity : AppCompatActivity() {
         }
         val sourceUrl = if (isPopup && !popupCommitted) mainWebView?.url else view.url
         val sourceAllowed = AccountSessionCoordinator.hostMatchesAllowed(sourceUrl?.let(Uri::parse), spec.allowedHosts)
-        if (!allowed && spec.providerId == "muse" && uri.scheme.equals("https", ignoreCase = true)) {
-            if ((isPopup && isConnectorOAuthPopup) || (!isPopup && isConnectorOAuthMain) || isMuseConnectorOAuthUrl(uri)) {
+        if (!allowed && uri.scheme.equals("https", ignoreCase = true)) {
+            if (spec.providerId == "muse" &&
+                ((isPopup && isConnectorOAuthPopup) || (!isPopup && isConnectorOAuthMain) || isMuseConnectorOAuthUrl(uri))
+            ) {
                 if (isPopup) isConnectorOAuthPopup = true else isConnectorOAuthMain = true
                 return false
             }
-            if (isPopup && (isMuseCloudPopup || sourceAllowed)) {
+            if (isPopup && isCloudBrowserProvider(spec.providerId) &&
+                !shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || isPopup) &&
+                (isMuseCloudPopup || sourceAllowed)
+            ) {
                 isMuseCloudPopup = true
                 return false
             }

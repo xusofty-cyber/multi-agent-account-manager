@@ -3631,6 +3631,19 @@ impl SessionManager {
     raw_uuid: &str,
     raw_cookies: &str,
   ) -> Result<ManagerSnapshot, String> {
+    self
+      .import_account_cookies_with_options(app, raw_provider, raw_uuid, raw_cookies, true)
+      .await
+  }
+
+  pub async fn import_account_cookies_with_options(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    raw_cookies: &str,
+    emit_notice: bool,
+  ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey {
@@ -3776,7 +3789,9 @@ impl SessionManager {
         return Ok(snap);
       }
       if xiaodou_protocol_mode || dot_protocol_mode {
-        let snap = self.refresh_lightweight_account_status(app, key, true).await?;
+        let snap = self
+          .refresh_lightweight_account_status(app, key, emit_notice)
+          .await?;
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
       }
@@ -3786,7 +3801,9 @@ impl SessionManager {
         self.schedule_auth_cloud_push(app);
         let snap = {
           let mut locked = self.inner.lock().await;
-          locked.notice = Some("已通过 Cookie 更新账号登录态并刷新页面".to_string());
+          if emit_notice {
+            locked.notice = Some("已通过 Cookie 更新账号登录态并刷新页面".to_string());
+          }
           Self::snapshot_from_locked(&locked)
         };
         self.emit_snapshot(app, &snap);
@@ -3797,14 +3814,18 @@ impl SessionManager {
         if let Some(summary) = win_cold_summary {
           self.apply_cookie_expiry_summary(app, &key, summary).await;
         } else {
-          self.refresh_account_cookie_expiry(app, key.clone(), true).await;
+          self
+            .refresh_account_cookie_expiry(app, key.clone(), emit_notice)
+            .await;
         }
       }
 
       self.schedule_auth_cloud_push(app);
       let snap = {
         let mut locked = self.inner.lock().await;
-        locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可加载".to_string());
+        if emit_notice {
+          locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可加载".to_string());
+        }
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
@@ -3823,7 +3844,9 @@ impl SessionManager {
         || provider_id.is_dot()
         || crate::agent_backend::is_plugin_protocol_capable(&provider_id)
       {
-        let snap = self.refresh_lightweight_account_status(app, key, true).await?;
+        let snap = self
+          .refresh_lightweight_account_status(app, key, emit_notice)
+          .await?;
         self.schedule_auth_cloud_push(app);
         return Ok(snap);
       }
@@ -3850,7 +3873,9 @@ impl SessionManager {
         }
         locked.persist_or_notify(MessageWrites::Unchanged);
         self.mark_store_dirty();
-        locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可进入".to_string());
+        if emit_notice {
+          locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可进入".to_string());
+        }
         Self::snapshot_from_locked(&locked)
       };
       self.schedule_auth_cloud_push(app);
