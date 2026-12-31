@@ -678,8 +678,14 @@ function resolveProxyPoolTestProviderId(
   return "generic";
 }
 
+let proxyHealthPendingProvider: ProviderId | null = null;
+let proxyHealthRotateCursor = 0;
+
 async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
-  if (proxyHealthInFlight) return;
+  if (proxyHealthInFlight) {
+    proxyHealthPendingProvider = providerId;
+    return;
+  }
   proxyHealthInFlight = true;
   try {
     const list = await invoke<AccountProxyHealthResult[]>("check_accounts_proxy_health", {
@@ -694,6 +700,11 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
   } catch {
   } finally {
     proxyHealthInFlight = false;
+    const queued = proxyHealthPendingProvider;
+    if (queued) {
+      proxyHealthPendingProvider = null;
+      void refreshProxyHealth(queued);
+    }
   }
 }
 
@@ -34705,6 +34716,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               proxyRelayUrl: acc.proxyRelayUrl ?? null,
               proxySkipSystemProxy: Boolean(acc.proxySkipSystemProxy),
             });
+            if (res.ok) {
+              proxyHealthMap.set(proxyHealthKey(targetPid, uuid), {
+                providerId: targetPid,
+                uuid,
+                configured: true,
+                ok: true,
+                latencyMs: res.latencyMs ?? null,
+                message: res.message || t("线路检测通过"),
+                routeLabel: res.landingLabel || res.exitIp || undefined,
+              });
+              rerenderPreservingScroll();
+            }
             await refreshProxyHealth(targetPid);
             showInlineNotice(
               res.ok
@@ -42644,6 +42667,21 @@ async function bootstrap(): Promise<void> {
   requestAnimationFrame(handleDesktopLayoutChange);
   void syncMuseAutoReloginConfigToBackend();
   void refreshProxyHealth(snapshot.selectedProviderId);
+  window.setInterval(() => {
+    if (!snapshot) return;
+    const failedProviders: ProviderId[] = [];
+    const seen = new Set<ProviderId>();
+    for (const item of proxyHealthMap.values()) {
+      if (!item.ok && !seen.has(item.providerId)) {
+        seen.add(item.providerId);
+        failedProviders.push(item.providerId);
+      }
+    }
+    if (failedProviders.length === 0) return;
+    const idx = proxyHealthRotateCursor % failedProviders.length;
+    proxyHealthRotateCursor += 1;
+    void refreshProxyHealth(failedProviders[idx]);
+  }, 60_000);
   setTimeout(() => {
     void runCheckForUpdates(true);
   }, 3000);
