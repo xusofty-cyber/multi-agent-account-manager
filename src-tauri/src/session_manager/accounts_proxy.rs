@@ -2408,6 +2408,7 @@ impl SessionManager {
 
   pub async fn check_accounts_proxy_health(
     &self,
+    app: &AppHandle,
     raw_provider: &str,
   ) -> Result<Vec<AccountProxyHealthResult>, String> {
     let provider_id =
@@ -2747,6 +2748,35 @@ impl SessionManager {
           route_label: None,
         });
       }
+    }
+    let cleared_snap = {
+      let mut locked = self.inner.lock().await;
+      let mut cleared = false;
+      for item in &out {
+        if !item.ok {
+          continue;
+        }
+        let key = AccountKey {
+          provider_id: item.provider_id.clone(),
+          uuid: item.uuid.clone(),
+        };
+        if locked
+          .account_page_errors
+          .get(&key)
+          .is_some_and(|msg| msg.starts_with("proxy:"))
+        {
+          locked.account_page_errors.remove(&key);
+          cleared = true;
+        }
+      }
+      if cleared {
+        Some(Self::snapshot_from_locked(&locked))
+      } else {
+        None
+      }
+    };
+    if let Some(snap) = cleared_snap {
+      self.emit_snapshot(app, &snap);
     }
     Ok(out)
   }

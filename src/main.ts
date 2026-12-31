@@ -43138,6 +43138,12 @@ async function bootstrap(): Promise<void> {
         failedProviders.push(item.providerId);
       }
     }
+    for (const err of snapshot.accountErrors ?? []) {
+      if (!seen.has(err.providerId) && parseAccountPageErrorDisplay(err.message).isProxyError) {
+        seen.add(err.providerId);
+        failedProviders.push(err.providerId);
+      }
+    }
     if (failedProviders.length === 0) return;
     const idx = proxyHealthRotateCursor % failedProviders.length;
     proxyHealthRotateCursor += 1;

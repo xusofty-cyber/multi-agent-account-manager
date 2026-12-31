@@ -2850,6 +2850,7 @@ async fn test_proxy_pool(
 
 #[tauri::command]
 async fn check_accounts_proxy_health(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   provider_id: String,
@@ -2857,7 +2858,7 @@ async fn check_accounts_proxy_health(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以检测代理延迟".to_string());
   }
-  mgr.check_accounts_proxy_health(&provider_id).await
+  mgr.check_accounts_proxy_health(&app, &provider_id).await
 }
 
 #[tauri::command]
