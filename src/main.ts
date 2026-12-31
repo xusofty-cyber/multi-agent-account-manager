@@ -753,6 +753,7 @@ const museNetDraftState: {
 type ModalMode =
   | { kind: "none" }
   | { kind: "muse-pc-nodes" }
+  | { kind: "keepalive-picker"; selectedProviders: ProviderId[] }
   | ({ kind: "add"; providerId: ProviderId } & AccountDraft)
   | ({ kind: "rename"; account: AccountRecord } & AccountDraft)
   | {
@@ -3459,6 +3460,28 @@ let modalReturnStack: ModalMode[] = [];
 let keepAliveRunning = false;
 let keepAliveGen = 0;
 let keepAliveProgress = "";
+let keepAliveProviderFilter: ProviderId[] | null = null;
+const KEEPALIVE_PROVIDER_FILTER_KEY = "maam_keepalive_provider_filter_v1";
+function loadKeepAliveProviderFilter(): ProviderId[] {
+  try {
+    const raw = localStorage.getItem(KEEPALIVE_PROVIDER_FILTER_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is ProviderId => typeof x === "string" && x.trim().length > 0);
+    }
+  } catch {}
+  return [];
+}
+function saveKeepAliveProviderFilter(pids: ProviderId[] | null): void {
+  try {
+    if (!pids || pids.length === 0) {
+      localStorage.removeItem(KEEPALIVE_PROVIDER_FILTER_KEY);
+    } else {
+      localStorage.setItem(KEEPALIVE_PROVIDER_FILTER_KEY, JSON.stringify(pids));
+    }
+  } catch {}
+}
 const keepAliveSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const KEEPALIVE_LOAD_TIMEOUT_MS = 90_000;
 const KEEPALIVE_DWELL_STORAGE_KEY = "maam_keepalive_dwell_sec";
@@ -3917,20 +3940,31 @@ function getActiveKeepAliveWindowKey(now = new Date()): string | null {
   return null;
 }
 
-function startKeepAliveRotation(bySchedule = false, windowKey: string | null = null): void {
+function startKeepAliveRotation(
+  bySchedule = false,
+  windowKey: string | null = null,
+  providerFilter: ProviderId[] | null = null
+): void {
   if (keepAliveRunning) return;
   if (!bySchedule) {
     dismissedKeepAliveWindowKey = null;
   }
+  const dedupedFilter =
+    providerFilter && providerFilter.length > 0
+      ? Array.from(new Set(providerFilter.map((p) => p.trim()).filter(Boolean)))
+      : [];
+  const normalizedFilter = dedupedFilter.length > 0 ? dedupedFilter : null;
+  keepAliveProviderFilter = normalizedFilter;
   keepAliveRunning = true;
   keepAliveStartedBySchedule = bySchedule;
   const g = ++keepAliveGen;
   rerenderPreservingScroll();
-  void runKeepAliveRotation(g, bySchedule, windowKey).finally(() => {
+  void runKeepAliveRotation(g, bySchedule, windowKey, normalizedFilter).finally(() => {
     if (g === keepAliveGen) {
       keepAliveRunning = false;
       keepAliveStartedBySchedule = false;
       keepAliveProgress = "";
+      keepAliveProviderFilter = null;
       rerenderPreservingScroll();
     }
   });
@@ -3942,6 +3976,7 @@ function stopKeepAliveRotation(): void {
   keepAliveStartedBySchedule = false;
   keepAliveGen++;
   keepAliveProgress = "";
+  keepAliveProviderFilter = null;
   rerenderPreservingScroll();
 }
 
@@ -4008,11 +4043,21 @@ async function waitKeepAliveAccountLoaded(
 async function runKeepAliveRotation(
   gen: number,
   bySchedule = false,
-  windowKey: string | null = null
+  windowKey: string | null = null,
+  providerFilter: ProviderId[] | null = null
 ): Promise<void> {
   while (gen === keepAliveGen) {
-    const rawAccounts = snapshot?.accounts ?? [];
-    if (rawAccounts.length === 0) return;
+    const rawAllAccounts = snapshot?.accounts ?? [];
+    const filterSet = providerFilter && providerFilter.length > 0 ? new Set(providerFilter) : null;
+    const rawAccounts = filterSet
+      ? rawAllAccounts.filter((a) => filterSet.has(a.providerId))
+      : rawAllAccounts;
+    if (rawAccounts.length === 0) {
+      if (!bySchedule && filterSet) {
+        showInlineNotice(t("所选平台暂无可保活账号"));
+      }
+      return;
+    }
     // 冻结/闲置时间最久（上次活跃时间最早）的账号优先保活
     const list: AccountKey[] = rawAccounts
       .map((a, idx) => ({
@@ -8747,7 +8792,21 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <span>${tHtml("命令")}</span>
           <span class="glass-cmd-kbd">${kbdText}</span>
         </button>
-        <button id="rail-keepalive-btn" class="glass-cmd-pill ${keepAliveRunning ? "active" : ""}" title="${tHtml(keepAliveRunning ? "轮换保活进行中，点击立即停止" : "轮换保活：依次切换并加载所有账号")}" type="button"><span>${keepAliveRunning ? escapeHtml(keepAliveProgress || t("保活中")) : tHtml("保活")}</span></button>
+        <button id="rail-keepalive-btn" class="glass-cmd-pill ${keepAliveRunning ? "active" : ""}" title="${escapeHtml(
+          keepAliveRunning
+            ? keepAliveProviderFilter && keepAliveProviderFilter.length > 0
+              ? t(
+                  "轮换保活进行中（{0}），点击立即停止",
+                  keepAliveProviderFilter
+                    .map((pid) => {
+                      const p = state.providers.find((item) => item.id === pid);
+                      return p ? localizeProviderShortName(p) : pid;
+                    })
+                    .join(", ")
+                )
+              : t("轮换保活进行中，点击立即停止")
+            : t("轮换保活：可选择全部或指定平台账号依次保活")
+        )}" type="button"><span>${keepAliveRunning ? escapeHtml(keepAliveProgress || t("保活中")) : tHtml("保活")}</span></button>
         <button id="rail-lock-btn" class="glass-cmd-pill" title="${tHtml(getLockHash() ? "立即锁定" : "锁定（请先在设置中设置密码）")}" type="button"><span>${tHtml("锁定")}</span></button>
         <div class="glass-seg-pill" data-lg-lens="theme-seg" role="group" aria-label="${tHtml("主题切换")}">
           <button class="glass-seg-btn icon-pill ${themeMode === "light" ? "active" : ""}" data-appearance-theme="light" title="${tHtml("白天")}" type="button">${ICON_THEME_LIGHT}</button>
@@ -13654,6 +13713,77 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "update") {
     return renderUpdateModal();
+  }
+  if (modal.kind === "keepalive-picker") {
+    const accountsByProvider = new Map<ProviderId, number>();
+    for (const acc of state.accounts) {
+      accountsByProvider.set(acc.providerId, (accountsByProvider.get(acc.providerId) ?? 0) + 1);
+    }
+    const providerItems = state.providers
+      .filter((p) => (accountsByProvider.get(p.id) ?? 0) > 0)
+      .map((p) => ({
+        provider: p,
+        count: accountsByProvider.get(p.id) ?? 0,
+      }));
+    const knownProviderIds = new Set(providerItems.map((item) => item.provider.id));
+    const validSelected = new Set(
+      modal.selectedProviders.filter((pid) => knownProviderIds.has(pid))
+    );
+    const selectedAccountCount = providerItems
+      .filter((item) => validSelected.has(item.provider.id))
+      .reduce((sum, item) => sum + item.count, 0);
+    const totalAccounts = state.accounts.length;
+    const listHtml =
+      providerItems.length === 0
+        ? `<div class="modal-hint">${tHtml("当前暂无可保活的账号")}</div>`
+        : `<div class="keepalive-picker-list">
+            ${providerItems
+              .map(({ provider: p, count }) => {
+                const checked = validSelected.has(p.id);
+                const shortName = localizeProviderShortName(p);
+                return `
+                  <div class="keepalive-picker-row ${checked ? "selected" : ""}">
+                    <label class="keepalive-picker-check">
+                      <input type="checkbox" class="keepalive-provider-checkbox" data-keepalive-pid="${escapeHtml(p.id)}" ${checked ? "checked" : ""} />
+                      <span class="keepalive-picker-logo">${renderProviderLogo(p)}</span>
+                      <span class="keepalive-picker-name">${escapeHtml(shortName)}</span>
+                      <span class="keepalive-picker-count">${tHtml("{0} 个账号", String(count))}</span>
+                    </label>
+                    <button class="btn mini-btn keepalive-only-btn" data-keepalive-only-pid="${escapeHtml(p.id)}" type="button">${tHtml("仅保活此平台")}</button>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>`;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card keepalive-picker-card" role="dialog" aria-modal="true" aria-label="${tHtml("选择保活范围")}">
+          <div class="modal-head-row">
+            <h3 class="modal-title">${tHtml("选择保活账号类型")}</h3>
+            <button id="modal-cancel-btn" class="icon-close-btn" type="button" aria-label="${tHtml("关闭")}">×</button>
+          </div>
+          <div class="modal-hint">${tHtml("可勾选一个或多个平台（如 Muse、Hark、Cue）集中保活，或直接点击右侧「仅保活此平台」立即开始。")}</div>
+          <div class="keepalive-picker-toolbar">
+            <button id="keepalive-start-all-btn" class="btn primary keepalive-all-btn" type="button" ${totalAccounts === 0 ? "disabled" : ""}>${tHtml("全部账号保活 ({0})", String(totalAccounts))}</button>
+            <div class="keepalive-picker-sel-tools">
+              <button id="keepalive-select-all-btn" class="mini-link-btn" type="button">${tHtml("全选")}</button>
+              <button id="keepalive-clear-sel-btn" class="mini-link-btn" type="button">${tHtml("清空")}</button>
+            </div>
+          </div>
+          ${listHtml}
+          <div class="modal-actions">
+            <button id="modal-cancel-btn-footer" class="btn secondary" type="button">${tHtml("取消")}</button>
+            <button id="keepalive-start-selected-btn" class="btn primary" type="button" ${validSelected.size === 0 ? "disabled" : ""}>
+              ${
+                validSelected.size === 0
+                  ? tHtml("请至少选择一个平台")
+                  : tHtml("开始保活所选 ({0} 类 · {1} 个)", String(validSelected.size), String(selectedAccountCount))
+              }
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
   }
   if (modal.kind === "muse-pc-nodes") {
     const museAccounts = state.accounts.filter((a) => a.providerId === "muse");
@@ -28600,7 +28730,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       return;
     }
-    startKeepAliveRotation(false);
+    const accounts = snapshot?.accounts ?? [];
+    if (accounts.length === 0) {
+      showInlineNotice(t("当前暂无可保活账号"));
+      return;
+    }
+    const uniqueProviders = new Set(accounts.map((a) => a.providerId));
+    if (uniqueProviders.size <= 1) {
+      startKeepAliveRotation(false, null, null);
+      return;
+    }
+    const saved = loadKeepAliveProviderFilter().filter((pid) => uniqueProviders.has(pid));
+    void setModal({ kind: "keepalive-picker", selectedProviders: saved });
   });
   document.querySelector('#rail-lock-btn')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
@@ -38082,6 +38223,68 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#modal-cancel-btn-footer")?.addEventListener("click", () => {
     void setModal({ kind: "none" });
   });
+
+  if (modal.kind === "keepalive-picker") {
+    document.querySelectorAll<HTMLInputElement>(".keepalive-provider-checkbox").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (modal.kind !== "keepalive-picker") return;
+        const pid = cb.dataset.keepalivePid || "";
+        if (!pid) return;
+        const next = new Set(modal.selectedProviders);
+        if (cb.checked) {
+          next.add(pid);
+        } else {
+          next.delete(pid);
+        }
+        const arr = Array.from(next);
+        saveKeepAliveProviderFilter(arr);
+        modal = { kind: "keepalive-picker", selectedProviders: arr };
+        rerenderPreservingScroll();
+      });
+    });
+
+    document.querySelector("#keepalive-select-all-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "keepalive-picker" || !snapshot) return;
+      const accountProviders = new Set(snapshot.accounts.map((a) => a.providerId));
+      const all = snapshot.providers
+        .filter((p) => accountProviders.has(p.id))
+        .map((p) => p.id);
+      saveKeepAliveProviderFilter(all);
+      modal = { kind: "keepalive-picker", selectedProviders: all };
+      rerenderPreservingScroll();
+    });
+
+    document.querySelector("#keepalive-clear-sel-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "keepalive-picker") return;
+      saveKeepAliveProviderFilter([]);
+      modal = { kind: "keepalive-picker", selectedProviders: [] };
+      rerenderPreservingScroll();
+    });
+
+    document.querySelector("#keepalive-start-all-btn")?.addEventListener("click", async () => {
+      startKeepAliveRotation(false, null, null);
+      await setModal({ kind: "none" });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>(".keepalive-only-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pid = btn.dataset.keepaliveOnlyPid || "";
+        if (!pid) return;
+        saveKeepAliveProviderFilter([pid]);
+        startKeepAliveRotation(false, null, [pid]);
+        await setModal({ kind: "none" });
+      });
+    });
+
+    document.querySelector("#keepalive-start-selected-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "keepalive-picker") return;
+      const selected = [...modal.selectedProviders];
+      if (selected.length === 0) return;
+      saveKeepAliveProviderFilter(selected);
+      startKeepAliveRotation(false, null, selected);
+      await setModal({ kind: "none" });
+    });
+  }
 
   document.querySelector("#muse-nodes-refresh-btn")?.addEventListener("click", async () => {
     museNodeFeedback = "";
