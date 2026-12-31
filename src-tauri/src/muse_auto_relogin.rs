@@ -1734,6 +1734,79 @@ pub async fn test_mail_connection(cfg: &MuseAutoReloginConfig) -> MuseMailTestRe
   }
 }
 
+pub(crate) fn resolve_email_from_admin_muse_payload(
+  data: &serde_json::Value,
+  alias: &str,
+) -> Option<String> {
+  let target = alias.trim().to_ascii_lowercase();
+  if target.is_empty() {
+    return None;
+  }
+  let arr = data
+    .as_array()
+    .or_else(|| data.get("accounts").and_then(|v| v.as_array()))
+    .or_else(|| data.get("items").and_then(|v| v.as_array()))
+    .or_else(|| data.get("data").and_then(|v| v.as_array()))?;
+
+  let match_fields = |fields: &[&str]| -> Option<String> {
+    let mut matched_email: Option<String> = None;
+    for acc in arr {
+      let Some(email) = acc
+        .get("email")
+        .and_then(|v| v.as_str())
+        .and_then(crate::storage::normalize_account_email)
+        .map(|s| s.to_ascii_lowercase())
+      else {
+        continue;
+      };
+      let name_match = fields.iter().any(|field| {
+        acc
+          .get(*field)
+          .and_then(|v| v.as_str())
+          .map(|s| s.trim().to_ascii_lowercase())
+          .is_some_and(|s| !s.is_empty() && s == target)
+      });
+      if name_match {
+        if let Some(prev) = matched_email.as_deref() {
+          if prev != email {
+            // 同名存在多个不同邮箱时放弃自动覆盖，避免误串号
+            return None;
+          }
+        } else {
+          matched_email = Some(email);
+        }
+      }
+    }
+    matched_email
+  };
+
+  match_fields(&[
+    "name",
+    "alias",
+    "accountName",
+    "account_name",
+    "displayName",
+    "display_name",
+    "title",
+    "label",
+  ])
+  .or_else(|| match_fields(&["remark"]))
+}
+
+/// 从邮局后台 `/admin/muse` (`/muse-accounts`) 按账号别名反查真实绑定邮箱。
+pub async fn resolve_email_from_admin_muse_by_alias(
+  cfg: &MuseAutoReloginConfig,
+  alias: &str,
+) -> Option<String> {
+  let clean = cfg.clone().sanitized();
+  if !clean.has_mail_credentials() || alias.trim().is_empty() {
+    return None;
+  }
+  let mail = UlifeMailClient::new(clean).ok()?;
+  let data = mail.get_json("/muse-accounts").await.ok()?;
+  resolve_email_from_admin_muse_payload(&data, alias)
+}
+
 fn build_relogin_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
   let mut builder = reqwest::Client::builder()
     .redirect(reqwest::redirect::Policy::none())
@@ -2780,5 +2853,27 @@ mod secret_storage_tests {
     let (decoded, had_plain) = decrypt_config_from_disk(cfg, &dir);
     assert!(had_plain);
     assert_eq!(decoded.mail_api_password, "legacy-plain");
+  }
+
+  #[test]
+  fn resolve_email_from_admin_muse_payload_matches_alias_and_guards_ambiguity() {
+    let payload = serde_json::json!({
+      "accounts": [
+        { "id": 1, "name": "云霓", "email": "YunNi@ulife.vip" },
+        { "id": 2, "alias": "云夜", "email": "yunye@qq.com" },
+        { "id": 3, "name": "重名测试", "email": "dup1@qq.com" },
+        { "id": 4, "name": "重名测试", "email": "dup2@qq.com" }
+      ]
+    });
+    assert_eq!(
+      resolve_email_from_admin_muse_payload(&payload, " 云霓 ").as_deref(),
+      Some("yunni@ulife.vip")
+    );
+    assert_eq!(
+      resolve_email_from_admin_muse_payload(&payload, "云夜").as_deref(),
+      Some("yunye@qq.com")
+    );
+    assert_eq!(resolve_email_from_admin_muse_payload(&payload, "重名测试"), None);
+    assert_eq!(resolve_email_from_admin_muse_payload(&payload, "不存在"), None);
   }
 }

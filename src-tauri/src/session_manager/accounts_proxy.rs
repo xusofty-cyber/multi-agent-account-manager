@@ -4988,7 +4988,7 @@ impl SessionManager {
     manual: bool,
   ) -> Result<crate::muse_auto_relogin::MuseReloginAttempt, String> {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    let (alias, email, proxy_url, proxy_hint, account_totp_secret) = {
+    let (alias, local_email, proxy_url, proxy_hint, account_totp_secret) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -4996,12 +4996,11 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id.is_muse() && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的 Muse 账号".to_string())?;
-      let email = acc
+      let local_email = acc
         .account_email
         .as_deref()
         .and_then(crate::storage::normalize_account_email)
-        .or_else(|| crate::storage::normalize_account_email(&acc.alias))
-        .ok_or_else(|| format!("账号「{}」未绑定邮箱，无法自动取验证码重登", acc.alias))?;
+        .or_else(|| crate::storage::normalize_account_email(&acc.alias));
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)
         .ok()
         .flatten()
@@ -5017,11 +5016,63 @@ impl SessionManager {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-      (acc.alias.clone(), email, proxy_url, proxy_hint, account_totp_secret)
+      (acc.alias.clone(), local_email, proxy_url, proxy_hint, account_totp_secret)
     };
 
     let mgr = crate::muse_auto_relogin::MuseAutoReloginManager::global();
     let mut cfg = mgr.try_begin(&uuid, manual)?;
+    let _in_flight_guard = mgr.in_flight_guard(uuid.clone());
+    let email = if let Some(remote_email) =
+      crate::muse_auto_relogin::resolve_email_from_admin_muse_by_alias(&cfg, &alias).await
+    {
+      let mut resolved_email = remote_email.clone();
+      if local_email
+        .as_deref()
+        .is_none_or(|e| !e.eq_ignore_ascii_case(&remote_email))
+      {
+        let updated_snap = {
+          let mut locked = self.inner.lock().await;
+          let occupied_by_other = locked.store.accounts.iter().any(|a| {
+            a.provider_id.is_muse()
+              && a.uuid != uuid
+              && a
+                .account_email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&remote_email))
+          });
+          if occupied_by_other {
+            eprintln!(
+              "[muse-relogin] /admin/muse 邮箱 {remote_email} 已被其他本地 Muse 账号占用，保留原邮箱"
+            );
+            if let Some(local) = local_email.clone() {
+              resolved_email = local;
+            }
+            None
+          } else if let Some(acc) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id.is_muse() && a.uuid == uuid && a.alias == alias)
+          {
+            acc.account_email = Some(remote_email.clone());
+            if let Err(err) = locked.persist_metadata() {
+              eprintln!("[muse-relogin] 持久化纠偏邮箱失败: {err}");
+            }
+            self.mark_store_dirty();
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap) = updated_snap {
+          self.emit_snapshot(app, &snap);
+        }
+      }
+      resolved_email
+    } else {
+      local_email.ok_or_else(|| format!("账号「{}」未绑定邮箱，无法自动取验证码重登", alias))?
+    };
+
     if let Some(secret) = account_totp_secret {
       cfg
         .totp_secrets
@@ -5030,7 +5081,6 @@ impl SessionManager {
         .totp_secrets
         .insert(uuid.trim().to_ascii_lowercase(), secret);
     }
-    let _in_flight_guard = mgr.in_flight_guard(uuid.clone());
     let _permit = mgr
       .semaphore()
       .acquire_owned()
@@ -5143,12 +5193,12 @@ impl SessionManager {
         .filter(|a| {
           a.provider_id.is_muse()
             && matches!(a.auth_state, AuthState::LoggedOut | AuthState::Unknown)
-            && a
-              .account_email
-              .as_deref()
-              .and_then(crate::storage::normalize_account_email)
-              .or_else(|| crate::storage::normalize_account_email(&a.alias))
-              .is_some()
+            && (!a.alias.trim().is_empty()
+              || a
+                .account_email
+                .as_deref()
+                .and_then(crate::storage::normalize_account_email)
+                .is_some())
         })
         .map(|a| a.uuid.clone())
         .collect()
