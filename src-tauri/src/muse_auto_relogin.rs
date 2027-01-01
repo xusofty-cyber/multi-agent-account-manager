@@ -1807,13 +1807,29 @@ pub async fn resolve_email_from_admin_muse_by_alias(
   resolve_email_from_admin_muse_payload(&data, alias)
 }
 
+fn redact_proxy_url(raw: &str) -> String {
+  if let Ok(mut u) = reqwest::Url::parse(raw) {
+    if !u.username().is_empty() {
+      let _ = u.set_username("***");
+    }
+    if u.password().is_some() {
+      let _ = u.set_password(Some("***"));
+    }
+    return u.to_string();
+  }
+  if let Some((_, host)) = raw.rsplit_once('@') {
+    return format!("***@{host}");
+  }
+  raw.to_string()
+}
+
 fn build_relogin_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
   let mut builder = reqwest::Client::builder()
     .redirect(reqwest::redirect::Policy::none())
     .timeout(Duration::from_secs(25));
   if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
     let proxy = reqwest::Proxy::all(raw_proxy)
-      .map_err(|e| format!("解析代理地址失败 ({raw_proxy}): {e}"))?;
+      .map_err(|e| format!("解析代理地址失败 ({}): {e}", redact_proxy_url(raw_proxy)))?;
     builder = builder.proxy(proxy);
   }
   builder

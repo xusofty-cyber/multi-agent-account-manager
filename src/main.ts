@@ -688,6 +688,7 @@ function resolveProxyPoolTestProviderId(
 
 let proxyHealthPendingProvider: ProviderId | null = null;
 let proxyHealthRotateCursor = 0;
+let proxyHealthRetryTimer: number | null = null;
 
 async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
   if (proxyHealthInFlight) {
@@ -43587,8 +43588,11 @@ async function bootstrap(): Promise<void> {
   requestAnimationFrame(handleDesktopLayoutChange);
   void syncMuseAutoReloginConfigToBackend();
   void refreshProxyHealth(snapshot.selectedProviderId);
-  window.setInterval(() => {
-    if (!snapshot) return;
+  if (proxyHealthRetryTimer !== null) {
+    window.clearInterval(proxyHealthRetryTimer);
+  }
+  proxyHealthRetryTimer = window.setInterval(() => {
+    if (!snapshot || document.hidden || appLocked) return;
     const failedProviders: ProviderId[] = [];
     const seen = new Set<ProviderId>();
     for (const item of proxyHealthMap.values()) {

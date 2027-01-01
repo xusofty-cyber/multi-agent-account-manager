@@ -5041,11 +5041,16 @@ impl SessionManager {
                 .is_some_and(|e| e.eq_ignore_ascii_case(&remote_email))
           });
           if occupied_by_other {
-            eprintln!(
-              "[muse-relogin] /admin/muse 邮箱 {remote_email} 已被其他本地 Muse 账号占用，保留原邮箱"
-            );
             if let Some(local) = local_email.clone() {
+              eprintln!(
+                "[muse-relogin] /admin/muse 邮箱 {remote_email} 已被其他本地 Muse 账号占用，保留原邮箱"
+              );
               resolved_email = local;
+            } else {
+              return Err(format!(
+                "账号「{}」匹配到的邮箱 {} 已被其他本地 Muse 账号占用，已中止自动重登",
+                alias, remote_email
+              ));
             }
             None
           } else if let Some(acc) = locked

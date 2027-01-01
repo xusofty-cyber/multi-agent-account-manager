@@ -499,7 +499,7 @@ pub async fn ensure_tdlib_runtime(
 
   let (rid, _) = current_tdlib_nuget_target();
   let url = tdlib_nuget_download_url();
-  let mut client_builder = reqwest::Client::builder()
+  let mut client_builder = crate::platform::new_reqwest_client_builder()
     .timeout(std::time::Duration::from_secs(120));
   if let Some(px) = proxy_url {
     let req_proxy = reqwest::Proxy::all(px.as_str())

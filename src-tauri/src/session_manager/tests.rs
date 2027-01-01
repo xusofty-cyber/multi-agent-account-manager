@@ -3038,11 +3038,13 @@
 
     let rel = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("约 3 天后重置"), now).unwrap();
     assert!((rel as i64 - (now + 3 * 86_400_000) as i64).abs() < 2_000);
-    let iso = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("2026-12-31"), now);
+    // Use a deterministic reference timestamp (2026-12-01T00:00:00Z) so date-string tests never rot.
+    let fixed_now_ms: u64 = 1_796_083_200_000;
+    let iso = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("2026-12-31"), fixed_now_ms);
     assert!(iso.is_some());
-    let en = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("Dec 31"), now);
+    let en = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("Dec 31"), fixed_now_ms);
     assert!(en.is_some());
-    let zh = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("12月31日"), now);
+    let zh = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("12月31日"), fixed_now_ms);
     assert!(zh.is_some());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
